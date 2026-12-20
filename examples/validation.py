@@ -1,4 +1,5 @@
-"""Reproducible validation: A/A false positives, JSD power, mock demos.
+"""Reproducible validation: A/A false positives, JSD and LT power,
+mock demos (including output-clamp and mixed-routing scenarios).
 
 Usage:
   PYTHONPATH=src python3 examples/validation.py --out ../research/v1-validation.json
@@ -11,6 +12,9 @@ only that fingerprint rule. They are NOT bounds for the global
 verdict: the full audit adds LT, tokenizer, returned-model, context,
 cache, reasoning and reliability axes, each of which can produce
 suspect on its own, and LT can detect drift the fingerprint misses.
+The LT simulation (``lt_simulations``) likewise bounds only its stated
+synthetic model; see ``simulate_logprob_power`` for the model, the
+level rule and the limits. Full run takes a few minutes.
 """
 from __future__ import annotations
 
@@ -21,6 +25,7 @@ import time
 
 from llm_audit_forge import __version__
 from llm_audit_forge.audit import Client, audit
+from llm_audit_forge.logprobs import simulate_logprob_power
 from llm_audit_forge.mock import serve
 from llm_audit_forge.stats import simulate_jsd
 
@@ -57,6 +62,8 @@ def demo(scenario, seed=2, ref="honest", ref_seed=1, **kw):
         rep = audit(target, reference, **kw)
         lt = rep["probes"]["logprob_tracking"]
         fp = rep["probes"]["fingerprint"]
+        mixed = rep["probes"].get("mixed_routing") or {}
+        limits = rep["probes"].get("limits") or {}
         return {
             "scenario": scenario, "reference": ref,
             "verdict": rep["verdict"],
@@ -66,6 +73,10 @@ def demo(scenario, seed=2, ref="honest", ref_seed=1, **kw):
             "fingerprint_p": (fp.get("global") or {}).get("p_value") if fp else None,
             "lt_S": lt.get("S"), "lt_p": lt.get("p_value"),
             "lt_level": lt.get("level"),
+            "mixed_lower_bound": mixed.get(
+                "incompatible_proportion_lower_bound"),
+            "mixed_lower_bound_ci95": mixed.get("lower_bound_ci95"),
+            "limits_verdict": limits.get("verdict"),
             "flags": rep["flags"],
             "requests_used": rep["budget"]["requests_used"],
         }
@@ -100,6 +111,32 @@ def main():
         "power_jsd0.05_n100": simulate_jsd(0.05, 100, runs=args.runs,
                                            permutations=99, seed=SEED + 6),
     }
+    # LT power simulation: B=249 permutations (audit defaults to
+    # B=1999, whose suspect p-gate is stricter); see
+    # simulate_logprob_power for the data-generating model and limits.
+    lt_points = {
+        "aa_sigma0.05_n8": dict(delta=0.0, n_per_prompt=8),
+        "aa_sigma0.05_n16": dict(delta=0.0, n_per_prompt=16),
+        "aa_sigma0.05_n32": dict(delta=0.0, n_per_prompt=32),
+        "aa_sigma0.20_n16": dict(delta=0.0, jitter_sigma=0.20),
+        "power_delta0.03_n16": dict(delta=0.03),
+        "power_delta0.06_n16": dict(delta=0.06),
+        "power_delta0.09_n16": dict(delta=0.09),
+        "power_delta0.12_n16": dict(delta=0.12),
+        "power_delta0.06_n8": dict(delta=0.06, n_per_prompt=8),
+        "power_delta0.06_n32": dict(delta=0.06, n_per_prompt=32),
+        "power_delta0.09_sigma0.10_n16": dict(delta=0.09,
+                                              jitter_sigma=0.10),
+        "power_delta0.06_sigma0.20_n16": dict(delta=0.06,
+                                              jitter_sigma=0.20),
+        "power_delta0.06_unrenormalized_n16": dict(delta=0.06,
+                                                   renormalize=False),
+    }
+    lt_simulations = {
+        name: simulate_logprob_power(runs=args.runs, permutations=249,
+                                     seed=SEED + 100 + i, **kw)
+        for i, (name, kw) in enumerate(lt_points.items())
+    }
     demos = []
     if not args.skip_demos:
         demos = [
@@ -119,6 +156,10 @@ def main():
             demo("honest", ref=None),
             demo("unauthorized", ref="unauthorized"),
             demo("honest", ref="always-500"),
+            demo("output-cap-clamp", claimed_output=8192),
+            demo("honest", seed=42, ref_seed=7, claimed_output=8192),
+            demo("output-natural-short", claimed_output=8192),
+            demo("mixed-routing", samples=100),
         ]
     result = {
         "tool_version": __version__,
@@ -130,6 +171,7 @@ def main():
                           "and LT can detect what fingerprint misses",
         "base_distribution": [0.40, 0.25, 0.20, 0.15],
         "simulations": simulations,
+        "lt_simulations": lt_simulations,
         "mock_demos": demos,
         "elapsed_s": round(time.time() - started, 1),
     }

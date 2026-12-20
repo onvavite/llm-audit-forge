@@ -231,6 +231,155 @@ def _alt_distribution(base, target_jsd):
     return alt
 
 
+def tv_counts(p: Counter, q: Counter) -> float:
+    """Total variation distance between two count distributions."""
+    tp, tq = sum(p.values()), sum(q.values())
+    if tp == 0 or tq == 0:
+        return 0.0
+    return 0.5 * sum(abs(p.get(k, 0) / tp - q.get(k, 0) / tq)
+                     for k in set(p) | set(q))
+
+
+def _mixture_components(groups, weights, rng, splits):
+    """Cross-fitted TV and unseen-label excess for (target, reference)
+    label groups. Both are lower-bound functionals for a mixture share:
+    cross-fitted TV estimates sum_k sign_k (p_k - q_k) / 2 with signs
+    chosen on an independent half (expectation at most the true TV,
+    zero under equality); unseen excess is the target rate of labels
+    absent from the reference sample minus the reference holdout rate
+    of labels absent from the other reference half (the holdout uses a
+    half-size reference, so the subtraction is conservative)."""
+    total_w = sum(weights)
+    cross_total = 0.0
+    unseen_total = 0.0
+    for (a, b), w in zip(groups, weights):
+        ref_set = set(b)
+        target_unseen = sum(1 for x in a if x not in ref_set) / len(a)
+        cross_vals = []
+        ref_unseen_vals = []
+        for _ in range(splits):
+            aa, bb = list(a), list(b)
+            rng.shuffle(aa)
+            rng.shuffle(bb)
+            ha, hb = len(aa) // 2, len(bb) // 2
+            if ha == 0 or hb == 0:
+                continue
+            first_half = set(bb[:hb])
+            ref_unseen_vals.append(
+                sum(1 for x in bb[hb:] if x not in first_half)
+                / max(1, len(bb) - hb))
+            for x1, y1, x2, y2 in ((aa[:ha], bb[:hb], aa[ha:], bb[hb:]),
+                                   (aa[ha:], bb[hb:], aa[:ha], bb[:hb])):
+                c1, c2 = Counter(x1), Counter(y1)
+                d1, d2 = Counter(x2), Counter(y2)
+                cats = set(c1) | set(c2) | set(d1) | set(d2)
+                cross_vals.append(0.5 * sum(
+                    (1 if c1.get(k, 0) / len(x1) >= c2.get(k, 0) / len(y1)
+                     else -1)
+                    * (d1.get(k, 0) / len(x2) - d2.get(k, 0) / len(y2))
+                    for k in cats))
+        cross = sum(cross_vals) / len(cross_vals) if cross_vals else 0.0
+        ref_unseen = (sum(ref_unseen_vals) / len(ref_unseen_vals)
+                      if ref_unseen_vals else 0.0)
+        cross_total += w * cross
+        unseen_total += w * (target_unseen - ref_unseen)
+    return cross_total / total_w, unseen_total / total_w
+
+
+def mixture_lower_bound(target_by_prompt, reference_by_prompt,
+                        splits=100, bootstrap=200, bootstrap_splits=10,
+                        permutations=99, seed=0):
+    """Lower bound on a mixed-routing proportion, from fingerprint labels.
+
+    Model per prompt: target = (1-pi) * reference + pi * alternate, with
+    a shared pi and an *unknown* alternate distribution. Then
+    TV(target, reference) = pi * TV(alternate, reference) <= pi, so any
+    lower-bound functional of TV also bounds pi from below. The estimate
+    is the larger of two such functionals (cross-fitted TV and
+    unseen-label excess; see ``_mixture_components``), because each is
+    strong where the other is weak: unseen labels catch a disjoint
+    alternate, cross-fitted TV catches a same-support alternate.
+
+    This is a lower bound, never an estimate of pi itself: pi can be
+    anywhere from the bound to 1, and exceeds the bound whenever the
+    alternate is close to the reference. No upper bound below 1 exists
+    without assumptions about the alternate, and none is claimed. The
+    interval is estimate +/- 1.96 bootstrap standard deviations,
+    clipped to [0, 1]; a pooled-label permutation null q95 for the same
+    estimator is reported as a detection reference.
+    """
+    rng = random.Random(seed)
+    prompts = []
+    for pid in sorted(set(target_by_prompt) & set(reference_by_prompt)):
+        a = list(target_by_prompt[pid] or [])
+        b = list(reference_by_prompt[pid] or [])
+        if a and b:
+            prompts.append((pid, a, b))
+    if not prompts:
+        return {"available": False,
+                "reason": "no prompt with labels on both sides"}
+    groups = [(a, b) for _pid, a, b in prompts]
+    weights = [min(len(a), len(b)) for a, b in groups]
+    cross, unseen = _mixture_components(groups, weights, rng, splits)
+    estimate = min(1.0, max(0.0, cross, unseen))
+    boot = []
+    for _ in range(bootstrap):
+        resampled = [(rng.choices(a, k=len(a)), rng.choices(b, k=len(b)))
+                     for a, b in groups]
+        bc, bu = _mixture_components(resampled, weights, rng,
+                                     bootstrap_splits)
+        boot.append(min(1.0, max(0.0, bc, bu)))
+    if boot:
+        mean_boot = sum(boot) / len(boot)
+        sd = math.sqrt(sum((x - mean_boot) ** 2 for x in boot) / len(boot))
+    else:
+        sd = 0.0
+    ci = [max(0.0, estimate - 1.959964 * sd),
+          min(1.0, estimate + 1.959964 * sd)]
+    nulls = []
+    for _ in range(permutations):
+        shuffled = []
+        for a, b in groups:
+            pooled = a + b
+            rng.shuffle(pooled)
+            shuffled.append((pooled[:len(a)], pooled[len(a):]))
+        nc, nu = _mixture_components(shuffled, weights, rng,
+                                     bootstrap_splits)
+        nulls.append(min(1.0, max(0.0, nc, nu)))
+    nulls.sort()
+    per_prompt = {}
+    for pid, a, b in prompts:
+        ref_set = set(b)
+        per_prompt[pid] = {
+            "tv_observed": tv_counts(Counter(a), Counter(b)),
+            "target_unseen_label_rate":
+                sum(1 for x in a if x not in ref_set) / len(a),
+            "n_target": len(a), "n_reference": len(b)}
+    return {
+        "available": True,
+        "method": "max(cross-fitted TV, unseen-label excess) over "
+                  "fingerprint prompts; bootstrap sd interval; "
+                  "permutation null reference",
+        "per_prompt": per_prompt,
+        "cross_fitted_tv": cross,
+        "unseen_label_excess": unseen,
+        "incompatible_proportion_lower_bound": estimate,
+        "lower_bound_ci95": ci,
+        "conservative_lower_bound": ci[0],
+        "bootstrap_sd": sd,
+        "bootstrap_draws": bootstrap,
+        "null_q95_estimate": _quantile(nulls, 0.95) if nulls else None,
+        "interpretation": "at least this proportion of target responses "
+                          "is incompatible with the reference "
+                          "distribution (shared-mixture model, unknown "
+                          "alternate). The true mixed proportion can be "
+                          "larger, up to 1, if the alternate distribution "
+                          "is close to the reference; this is a lower "
+                          "bound, not an estimate of the routed share, "
+                          "and it uses fingerprint labels only",
+    }
+
+
 def simulate_jsd(true_jsd, n, runs=200, permutations=99, seed=20261220,
                  base=(0.40, 0.25, 0.20, 0.15), alpha=0.01, effect_floor=0.02):
     """Reproducible Monte-Carlo of the core single-prompt decision rule.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llm-audit-forge"
-version = "0.9.0"
+version = "0.10.0"
 description = "Bounded-evidence audits for OpenAI-compatible LLM endpoints"
 readme = "README.md"
 requires-python = ">=3.10"

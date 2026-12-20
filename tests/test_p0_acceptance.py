@@ -677,7 +677,7 @@ class P07ContextTest(MockCase):
 
 class P08ReadmeDryRunTest(unittest.TestCase):
     def test_version_honest(self):
-        self.assertEqual(__version__, "0.9.0")
+        self.assertEqual(__version__, "0.10.0")
 
     def test_dry_run_counts_replication_reserve(self):
         stdout = io.StringIO()
@@ -689,10 +689,11 @@ class P08ReadmeDryRunTest(unittest.TestCase):
                          "--claimed-output", "16384", "--dry-run"])
         self.assertEqual(code, 0)
         plan = json.loads(stdout.getvalue())
-        self.assertEqual(plan["planned_requests"], 890)
+        self.assertEqual(plan["planned_requests"], 891)
         self.assertEqual(plan["replication_reserve_requests"], 360)
         self.assertEqual(plan["lt_formal_replication_reserve_requests"], 192)
-        self.assertEqual(plan["planned_requests_max_with_replication"], 1442)
+        self.assertEqual(plan["output_clamp_replication_reserve_requests"], 1)
+        self.assertEqual(plan["planned_requests_max_with_replication"], 1444)
         self.assertEqual(plan["context_sizes_words"], [32000, 64000, 115200])
 
 

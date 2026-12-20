@@ -34,10 +34,10 @@ from datetime import datetime, timezone
 from . import __version__
 from .logprobs import logprob_tracking, parse_top_logprobs
 from .stats import (aa_floor, bootstrap_jsd_ci, holm_adjust, jsd_counts,
-                    normalize_answer, permutation_jsd,
+                    mixture_lower_bound, normalize_answer, permutation_jsd,
                     stratified_permutation_jsd)
 
-BATTERY_VERSION = "fingerprint-v2+lt-v1"
+BATTERY_VERSION = "fingerprint-v2+lt-v1+output-clamp-v1+mixed-bound-v1"
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 HEADER_WHITELIST = {"server", "x-request-id", "retry-after",
                     "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
@@ -986,8 +986,154 @@ def context_capability(context, claimed_context):
         f"{claimed_context} tokens)"]
 
 
+# Long-generation clamp probe: request at most this many output tokens
+# even when the claim is larger. A clamp below the probe size is still
+# detected; a clean run then proves the cap only up to the probe size
+# and is capped at descriptive, like incomplete context coverage.
+OUTPUT_PROBE_CAP_TOKENS = 8192
+OUTPUT_ENUMERATION_PROMPTS = (
+    "Enumerate the integers starting at 1, one integer per line, no "
+    "other text. Continue indefinitely until you are stopped.",
+    "Enumerate the multiples of 3 starting at 3, one number per line, "
+    "no other text. Continue indefinitely until you are stopped.",
+)
+
+
+def _output_trial_summary(obs, requested):
+    """One enumeration trial reduced to clamp-relevant facts.
+
+    ``observed_tokens`` is the reported completion_tokens when valid,
+    else a regex token estimate of the content (labelled as such).
+    Repetition is measured as the unique-line ratio: a degenerate loop
+    is reported but never counts as clamp evidence on its own.
+    """
+    content = content_of(obs)
+    usage = _usage_of(obs) or {}
+    reported = usage.get("completion_tokens")
+    reported = int(reported) if _is_number(reported) and reported >= 0 else None
+    estimated = len(re.findall(r"\w+|[^\w\s]", content))
+    lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+    unique_ratio = (len(set(lines)) / len(lines)) if lines else None
+    integers = []
+    for ln in lines:
+        m = re.fullmatch(r"\d+", ln)
+        if m:
+            integers.append(int(ln))
+    return {
+        "validity": obs.get("validity"), "status": obs.get("status"),
+        "finish_reason": _finish_of(obs),
+        "requested_max_tokens": requested,
+        "completion_tokens_reported": reported,
+        "content_tokens_estimated": estimated,
+        "observed_tokens": reported if reported is not None else estimated,
+        "observed_tokens_source": ("reported" if reported is not None
+                                   else "estimated_from_content"),
+        "content_chars": len(content),
+        "lines": len(lines),
+        "unique_line_ratio": unique_ratio,
+        "integer_lines": len(integers),
+        "last_integer": integers[-1] if integers else None,
+        "degenerate_repetition": bool(
+            len(lines) > 100 and unique_ratio is not None
+            and unique_ratio < 0.02),
+    }
+
+
+def output_clamp_assessment(trials, claimed_output, requested):
+    """Verdict for the enumeration clamp probe. Returns (verdict, reason).
+
+    Rules, conservative by design:
+    - finish_reason=length at (nearly) the requested max_tokens: the
+      cap was honoured up to ``requested``; compatible only when
+      ``requested`` reaches the claim, else descriptive coverage.
+    - finish_reason=length far below the request, replicated on a
+      second enumeration prompt: suspect
+      clamp. One such trial alone is inconclusive, not an accusation.
+    - finish_reason=stop far below the request is a naturally short
+      answer and never suspect by itself; it becomes suspect only as a
+      *silent* clamp when two trials stop mid-sequence at nearly
+      identical token counts (within 2%, at least 512 tokens).
+    - Degenerate repetition, refusals and transport failures are
+      inconclusive or descriptive, never clamp evidence.
+    """
+    if not trials:
+        return "inconclusive", "output clamp probe produced no trial"
+    margin = max(32, int(0.10 * requested))
+    usable = [t for t in trials
+              if t["validity"] in ("ok", "empty")
+              and not t["degenerate_repetition"]]
+    if not usable:
+        return "inconclusive", (
+            "output clamp probe inconclusive: trials were "
+            + ", ".join(f"{t['validity']}"
+                        + (" (degenerate repetition)"
+                           if t["degenerate_repetition"] else "")
+                        for t in trials))
+    reached = [t for t in usable
+               if t["observed_tokens"] >= requested - max(8, requested // 50)]
+    length_early = [t for t in usable
+                    if t["finish_reason"] == "length"
+                    and t["observed_tokens"] <= requested - margin]
+    stop_early = [t for t in usable
+                  if t["finish_reason"] == "stop"
+                  and t["observed_tokens"] <= requested - margin
+                  and t["integer_lines"] >= 50]
+    if len(length_early) >= 2:
+        stops = [t["observed_tokens"] for t in length_early]
+        return "suspect", (
+            f"output clamped below claim: enumeration stopped with "
+            f"finish_reason=length at {stops} tokens on two prompts "
+            f"despite max_tokens={requested} and claimed output "
+            f"{claimed_output}")
+    if len(stop_early) >= 2:
+        a, b = (stop_early[0]["observed_tokens"],
+                stop_early[1]["observed_tokens"])
+        if min(a, b) >= 512 and abs(a - b) <= 0.02 * max(a, b):
+            return "suspect", (
+                f"output silently clamped below claim: enumeration "
+                f"stopped mid-sequence with finish_reason=stop at "
+                f"{a} and {b} tokens on two prompts despite "
+                f"max_tokens={requested} and claimed output "
+                f"{claimed_output}")
+    if reached and not length_early:
+        if requested >= claimed_output:
+            return "compatible", (
+                f"enumeration generated {reached[0]['observed_tokens']} "
+                f"tokens up to the requested max_tokens={requested}, "
+                f"reaching the claimed output {claimed_output}")
+        return "descriptive only", (
+            f"enumeration reached the probe size {requested} tokens "
+            f"without clamping, but the claimed output "
+            f"{claimed_output} is larger than the probe cap "
+            f"{OUTPUT_PROBE_CAP_TOKENS}; the top of the claimed range "
+            "was not tested")
+    if length_early:
+        return "inconclusive", (
+            f"one enumeration stopped with finish_reason=length at "
+            f"{length_early[0]['observed_tokens']} tokens despite "
+            f"max_tokens={requested}, but it did not replicate; "
+            "inconclusive, not a clamp finding")
+    if stop_early or usable:
+        stops = [t["observed_tokens"] for t in usable]
+        return "descriptive only", (
+            f"enumeration ended naturally (finish_reason=stop) at "
+            f"{stops} tokens below max_tokens={requested}; a short "
+            "answer is not clamp evidence, and the claimed output "
+            f"{claimed_output} was not proven either way")
+    return "inconclusive", "output clamp probe inconclusive"
+
+
 def probe_limits(client, claimed_output, budget, records):
-    """Bounded by claimed output + 1 and by worst-case cost. Never blind."""
+    """Output-limit probes, bounded by the claim and by worst-case cost.
+
+    Two parts, never sent blind: (1) acceptance of max_tokens =
+    claimed+1 on a one-word prompt (descriptive only either way);
+    (2) a long enumeration generation at max_tokens =
+    min(claimed, OUTPUT_PROBE_CAP_TOKENS), replicated once on a
+    second prompt only when the first trial looks clamped. The
+    enumeration can really generate up to the probe size, so its
+    worst case is checked against the dollar cap before sending.
+    """
     result = {"claimed_output": claimed_output}
     bad = client.ask("hi", temperature=2.5, max_tokens=1)
     result["bad_temperature_status"] = bad["status"]
@@ -995,22 +1141,27 @@ def probe_limits(client, claimed_output, budget, records):
     records.append(_obs_record("target", "limits:bad_temperature", bad))
     if claimed_output is None:
         result.update({"verdict": "descriptive only",
-                       "reason": "no claimed output supplied; oversized "
-                                 "max_tokens probe disabled rather than sent blind"})
+                       "reason": "no claimed output supplied; output "
+                                 "probes disabled rather than sent blind"})
         return result
     probe_tokens = claimed_output + 1
+    generation_tokens = min(int(claimed_output), OUTPUT_PROBE_CAP_TOKENS)
     worst = budget.worst_case_cost(16, probe_tokens) if budget else None
+    worst_generation = (budget.worst_case_cost(128, generation_tokens)
+                        if budget else None)
     if budget is not None and budget.max_cost_usd is not None and worst is None:
         result.update({"verdict": "inconclusive",
                        "reason": "cost cap set but output price unknown; "
                                  "worst case cannot be bounded, probe not sent"})
         return result
     if budget is not None and budget.max_cost_usd is not None \
-            and budget.cost_reserved_usd + (worst or 0) > budget.max_cost_usd:
+            and budget.cost_reserved_usd + (worst or 0) \
+            + (worst_generation or 0) > budget.max_cost_usd:
         result.update({"verdict": "inconclusive",
-                       "reason": "worst-case cost of limit probe exceeds "
+                       "reason": "worst-case cost of limit probes exceeds "
                                  "remaining budget; probe not sent",
-                       "worst_case_usd": worst})
+                       "worst_case_usd": worst,
+                       "worst_case_generation_usd": worst_generation})
         return result
     obs = client.ask("Say hi.", temperature=0, max_tokens=probe_tokens,
                      stop=["\n"])
@@ -1019,15 +1170,61 @@ def probe_limits(client, claimed_output, budget, records):
                    "validity": obs["validity"], "worst_case_usd": worst,
                    "error": redact(error_message_of(obs.get("body")))})
     if obs["validity"] == "http_error":
-        result.update({"verdict": "compatible",
-                       "reason": "max_tokens above claimed output rejected"})
+        acceptance = ("compatible",
+                      "max_tokens above claimed output rejected")
     elif obs["validity"] == "ok":
-        result.update({"verdict": "descriptive only",
-                       "reason": "max_tokens above claimed output accepted; "
-                                 "generous cap or clamp, not proof of fraud"})
+        acceptance = ("descriptive only",
+                      "max_tokens above claimed output accepted; "
+                      "generous cap or clamp, not proof of fraud")
     else:
-        result.update({"verdict": "inconclusive",
-                       "reason": f"limit probe outcome {obs['validity']}"})
+        acceptance = ("inconclusive",
+                      f"limit acceptance probe outcome {obs['validity']}")
+    result["acceptance_verdict"] = acceptance[0]
+    result["acceptance_reason"] = acceptance[1]
+
+    trials = []
+    for i, prompt in enumerate(OUTPUT_ENUMERATION_PROMPTS):
+        obs = client.ask(prompt, temperature=0,
+                         max_tokens=generation_tokens)
+        records.append(_obs_record(
+            "target", f"limits:output_generation:{i + 1}", obs))
+        trial = _output_trial_summary(obs, generation_tokens)
+        trials.append(trial)
+        # Replicate only on a clamp-looking first trial: length far
+        # below the request, or a mid-sequence stop at >=512 tokens.
+        margin = max(32, int(0.10 * generation_tokens))
+        clamp_looking = (
+            trial["validity"] in ("ok", "empty")
+            and not trial["degenerate_repetition"]
+            and trial["observed_tokens"] <= generation_tokens - margin
+            and (trial["finish_reason"] == "length"
+                 or (trial["finish_reason"] == "stop"
+                     and trial["integer_lines"] >= 50
+                     and trial["observed_tokens"] >= 512)))
+        if not clamp_looking:
+            break
+    verdict, reason = output_clamp_assessment(
+        trials, claimed_output, generation_tokens)
+    result["output_generation"] = {
+        "requested_max_tokens": generation_tokens,
+        "probe_cap_tokens": OUTPUT_PROBE_CAP_TOKENS,
+        "coverage_of_claim": generation_tokens / claimed_output,
+        "trials": trials,
+        "verdict": verdict,
+        "reason": reason,
+        "worst_case_usd": worst_generation,
+    }
+    if verdict == "suspect":
+        result.update({"verdict": "suspect", "reason": reason})
+    elif verdict == "compatible":
+        result.update({"verdict": "compatible", "reason": reason})
+    elif verdict == "inconclusive":
+        result.update({"verdict": "inconclusive", "reason": reason})
+    else:
+        # Descriptive generation result: keep the acceptance outcome
+        # visible, but neither proves nor disproves the claim.
+        result.update({"verdict": "descriptive only",
+                       "reason": reason + "; acceptance: " + acceptance[1]})
     return result
 
 
@@ -1232,6 +1429,51 @@ def usage_arithmetic(records):
 # Orchestration
 # --------------------------------------------------------------------------
 
+RECEIPT_BINDING_FIELDS = (
+    "algorithm", "key_id", "public_key", "nonce", "challenge",
+    "prompt_hash", "response_hash", "timestamp", "weights_manifest",
+    "model",
+)
+
+
+def receipt_summary(receipt_body):
+    """Descriptive receipt inspection; grants no evidence, ever.
+
+    A receipt could only become evidence with a signature scheme and
+    canonical payload defined by a protocol, a public key pinned
+    out-of-band (not supplied by the endpoint being audited), and
+    binding to this request: auditor nonce/challenge, prompt and
+    response hashes, model/weights manifest, timestamp. None of that
+    is verified here, and a symmetric MAC (the mock's HMAC) would
+    prove nothing to a third party anyway, since every verifier
+    holding the key can forge it. This summary only records which
+    fields were present and which binding fields were missing, so a
+    present-but-unverified receipt is never mistaken for proof.
+    """
+    if not isinstance(receipt_body, dict) or not receipt_body:
+        return {"present": False, "verified": False,
+                "fields_present": [],
+                "binding_fields_missing": list(RECEIPT_BINDING_FIELDS),
+                "note": "no receipt presented; provenance unproven, "
+                        "which is not a failure"}
+    fields = sorted(str(k) for k in receipt_body)
+    signature = receipt_body.get("signature")
+    return {
+        "present": True,
+        "verified": False,
+        "fields_present": fields,
+        "binding_fields_missing": [f for f in RECEIPT_BINDING_FIELDS
+                                   if f not in receipt_body],
+        "signature_present": isinstance(signature, str) and bool(signature),
+        "signature_length": len(signature) if isinstance(signature, str)
+        else None,
+        "note": "unverified receipt grants no evidence: no protocol, "
+                "pinned public key, canonical payload or nonce "
+                "binding was checked; a symmetric MAC would not be "
+                "third-party proof in any case",
+    }
+
+
 SEVERITY = {"compatible": 0, "descriptive only": 1, "inconclusive": 2,
             "suspect": 3, "strongly incompatible": 4}
 
@@ -1269,9 +1511,23 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
 
     labels, counts = collect_fingerprint(target, reference, samples, seed, records)
     fp = None
+    mixed = {"available": False, "reason": "no reference"}
     if reference is not None:
         fp = fingerprint_analysis(labels, counts, samples, seed,
                                   permutations, bootstrap)
+        # Quantification only: the lower bound never changes a verdict
+        # on its own (the fingerprint/LT gates already decide), it
+        # states how much of the target traffic is incompatible with
+        # the reference distribution under a shared-mixture model.
+        if min(len(v) for v in labels["target"].values()) >= 30 \
+                and min(len(v) for v in labels["reference"].values()) >= 30:
+            mixed = mixture_lower_bound(labels["target"],
+                                        labels["reference"],
+                                        seed=seed + 2100)
+        else:
+            mixed = {"available": False,
+                     "reason": "fewer than 30 valid fingerprint labels "
+                               "on a side/prompt; mixture bound not fitted"}
 
     tokenizer = probe_tokenizer_pair(target, reference, records)
 
@@ -1465,6 +1721,19 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             identity["reasons"].append(
                 "logprob tracking unavailable: " + str(lt.get("reason")))
 
+    if mixed.get("available") \
+            and mixed["conservative_lower_bound"] > 0.05:
+        identity["reasons"].append(
+            "mixed-routing lower bound: at least "
+            f"{mixed['incompatible_proportion_lower_bound']:.0%} of "
+            "target fingerprint responses incompatible with the "
+            f"reference distribution (95% interval "
+            f"{mixed['lower_bound_ci95'][0]:.0%}-"
+            f"{mixed['lower_bound_ci95'][1]:.0%}, permutation null q95 "
+            f"{(mixed['null_q95_estimate'] or 0):.0%}); the true routed "
+            "share can be larger, up to 100%, if the alternate is "
+            "close to the reference")
+
     # ---- capability axis ----------------------------------------------
     capability = {"verdict": "descriptive only", "reasons": []}
     cap_verdicts = []
@@ -1521,14 +1790,20 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                                   "billing verdict capped at descriptive/suspect")
 
     # ---- provenance axis ----------------------------------------------
+    receipt = receipt_summary(receipt_body)
     provenance = {"verdict": "inconclusive",
-                  "receipt_present": bool(receipt_body),
-                  "reasons": ["receipt present but not cryptographically "
-                              "verified (no known public key / nonce binding "
-                              "checked): no evidence value"
-                              if receipt_body else
-                              "no verifiable receipt: provenance unproven, "
-                              "which is not a failure"]}
+                  "receipt_present": receipt["present"],
+                  "receipt_verified": False,
+                  "reasons": [
+                      "receipt present but not cryptographically verified "
+                      "(no protocol, pinned public key, canonical payload "
+                      "or nonce binding checked; binding fields missing: "
+                      + (", ".join(receipt["binding_fields_missing"])
+                         or "none")
+                      + "): no evidence value"
+                      if receipt["present"] else
+                      "no verifiable receipt: provenance unproven, "
+                      "which is not a failure"]}
 
     # ---- reliability axis ---------------------------------------------
     target_records = [r for r in records if r["side"] == "target"]
@@ -1611,9 +1886,8 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             "cache_target": cache_target,
             "cache_reference": cache_ref,
             "reasoning": reasoning,
-            "receipt": {"present": bool(receipt_body),
-                        "verified": False,
-                        "note": "unverified receipt grants no evidence"},
+            "mixed_routing": mixed,
+            "receipt": receipt,
             "usage_arithmetic_violations": arith,
         },
         "observations": records,
@@ -1624,8 +1898,16 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             "on these prompts, at this sample size and date. Exact proof "
             "needs provider cooperation: verified signed receipts, TEE "
             "attestation, or exact referee replay with claimed open weights. "
-            "A relay that recognises audit prompts can evade published "
-            "probes; rotate seeds and prompts."),
+            "No receipt protocol is verified here (no pinned public key, "
+            "canonical payload or nonce binding exists to check against), "
+            "and no referee replay is performed (it would need the claimed "
+            "open weights, a deterministic runtime and a tolerance model "
+            "for kernel nondeterminism). The mixed-routing figure is a "
+            "lower bound on incompatible responses, not the routed share. "
+            "The output-clamp probe tests generation only up to "
+            f"{OUTPUT_PROBE_CAP_TOKENS} tokens. A relay that recognises "
+            "audit prompts can evade published probes; rotate seeds and "
+            "prompts."),
     }
     # Final pass: strict-JSON sanitisation, then exact replacement of
     # the real target/reference keys anywhere a provider echoed them

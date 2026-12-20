@@ -13,8 +13,8 @@ import os
 import sys
 import tempfile
 
-from .audit import (Client, audit, redact, render_markdown,
-                    validate_base_url)
+from .audit import (OUTPUT_PROBE_CAP_TOKENS, Client, audit, redact,
+                    render_markdown, validate_base_url)
 from .mock import SCENARIOS, serve
 
 EXIT_CODES = {"compatible": 0, "suspect": 2, "strongly incompatible": 3,
@@ -98,6 +98,8 @@ def main(argv=None) -> int:
     m.add_argument("--port", type=int, default=8765)
     m.add_argument("--seed", type=int, default=None)
     m.add_argument("--jitter", type=float, default=None)
+    m.add_argument("--mixed-rate", type=float, default=0.25,
+                   help="mixed-routing scenario: substitution share 0-1")
     m.add_argument("--debug-headers", action="store_true",
                    help="leak scenario in a header (never for detection tests)")
 
@@ -157,8 +159,14 @@ def main(argv=None) -> int:
             print("usage error: --jitter must be finite and non-negative",
                   file=sys.stderr)
             return USAGE
+        if not math.isfinite(args.mixed_rate) \
+                or not 0.0 <= args.mixed_rate <= 1.0:
+            print("usage error: --mixed-rate must be between 0 and 1",
+                  file=sys.stderr)
+            return USAGE
         server = serve(args.scenario, host, args.port, seed=args.seed,
-                       jitter=args.jitter, debug=args.debug_headers)
+                       jitter=args.jitter, debug=args.debug_headers,
+                       mixed_rate=args.mixed_rate)
         print(f"mock scenario={args.scenario} seed={args.seed} listening on "
               f"http://{host}:{args.port}/v1", flush=True)
         try:
@@ -225,7 +233,7 @@ def main(argv=None) -> int:
                + 16 * sides
                + (6 * args.lt_samples * 2 if sides == 2 else 0)
                + 3 * len(ctx_sizes)
-               + 1 + (1 if args.claimed_output else 0)
+               + 1 + (2 if args.claimed_output else 0)
                + 6
                + 4 * sides
                + (40 if sides == 2 else 0)
@@ -233,6 +241,7 @@ def main(argv=None) -> int:
     replication_reserve = (3 * min(args.samples, 60) * 2
                            if sides == 2 else 0)
     lt_formal_reserve = (6 * args.lt_samples * 2 if sides == 2 else 0)
+    output_clamp_reserve = 1 if args.claimed_output else 0
     if args.dry_run:
         worst = None
         if args.price_input > 0 and args.price_output > 0:
@@ -240,7 +249,8 @@ def main(argv=None) -> int:
             # probes ~256 prompt chars + 1024 template margin each,
             # context prompts ~7 chars per filler word, cache prefix
             # ~18k chars per step. Includes replication reserves.
-            total_reqs = planned + replication_reserve + lt_formal_reserve
+            total_reqs = (planned + replication_reserve
+                          + lt_formal_reserve + output_clamp_reserve)
             ctx_chars = 3 * sum(ctx_sizes) * 7
             cache_chars = 4 * sides * 18_000
             input_tokens = (total_reqs * (256 + 1024)
@@ -248,14 +258,23 @@ def main(argv=None) -> int:
             worst = (input_tokens * args.price_input
                      + total_reqs * 16 * args.price_output) / 1_000_000
             if args.claimed_output:
-                worst += args.claimed_output * args.price_output / 1_000_000
+                # Acceptance probe (claimed+1) plus enumeration
+                # generation up to the probe cap, plus its possible
+                # replication at the same size.
+                worst += (args.claimed_output
+                          + 2 * min(args.claimed_output,
+                                    OUTPUT_PROBE_CAP_TOKENS)) \
+                    * args.price_output / 1_000_000
         print(json.dumps({
             "dry_run": True,
             "planned_requests": planned,
             "replication_reserve_requests": replication_reserve,
             "lt_formal_replication_reserve_requests": lt_formal_reserve,
+            "output_clamp_replication_reserve_requests":
+                output_clamp_reserve,
             "planned_requests_max_with_replication":
-                planned + replication_reserve + lt_formal_reserve,
+                planned + replication_reserve + lt_formal_reserve
+                + output_clamp_reserve,
             "context_sizes_words": ctx_sizes,
             "max_requests": args.max_requests,
             "max_cost_usd": args.max_cost_usd,

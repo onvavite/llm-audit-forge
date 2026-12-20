@@ -14,6 +14,8 @@ import math
 import random
 import statistics
 
+from .stats import wilson_interval
+
 
 def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
@@ -298,3 +300,157 @@ def logprob_tracking(per_prompt, permutations=999, seed=0, expected_n=None):
             "limits": "LT shows first-token logprob distributions differ on "
                       "these prompts; cause (weights, quantization, system "
                       "prompt, template, kernels, hardware) is undetermined."}
+
+
+# --------------------------------------------------------------------------
+# Power simulation (synthetic, seeded; no provider data)
+# --------------------------------------------------------------------------
+
+LT_SIM_BASE_PROBS = (0.42, 0.20, 0.12, 0.08, 0.05, 0.035, 0.025, 0.018,
+                     0.012, 0.008, 0.005, 0.004, 0.003, 0.002, 0.0015,
+                     0.001, 0.0008, 0.0006, 0.0004, 0.0003)
+
+
+def _lt_sim_log_probs(delta, renormalize=True):
+    """Base and shifted log-probabilities for the simulation model.
+
+    The shift tilts mass away from the tail: log p_i moves by
+    -delta * (0.2 + 0.08 i). With ``renormalize`` the shifted
+    probabilities are rescaled to the base total mass, as a real
+    normalized distribution would be; without it they simply drop,
+    which inflates S (that is what the local mock does, so the
+    unrenormalized variant is kept as a labelled sensitivity case,
+    not as the headline model).
+    """
+    base = list(LT_SIM_BASE_PROBS)
+    shifted = [p * math.exp(-delta * (0.2 + 0.08 * i))
+               for i, p in enumerate(base)]
+    if renormalize and delta:
+        scale = sum(base) / sum(shifted)
+        shifted = [p * scale for p in shifted]
+    return ([math.log(p) for p in base],
+            [math.log(p) for p in shifted])
+
+
+def simulate_logprob_power(delta=0.0, n_per_prompt=16, prompts=6, runs=200,
+                           permutations=499, seed=20261220,
+                           jitter_sigma=0.05, renormalize=True):
+    """Reproducible Monte-Carlo of the LT level rule.
+
+    Data-generating model, stated plainly because the numbers mean
+    nothing without it: every prompt shares the same top-20 base
+    distribution; the target side is tilted by ``delta`` (see
+    ``_lt_sim_log_probs``); each row is the log-probability vector plus
+    iid Gaussian jitter of ``jitter_sigma`` nats per token; both sides
+    return the full top-20, so there is no imputation and no top-k
+    truncation. The decision rule is exactly the level rule of
+    ``logprob_tracking`` (strong: S>=0.30 and p<0.01; suspect:
+    p<=max(0.001, 2/(B+1)), S>=0.05, >=2 prompts with S>=0.05; watch:
+    p<0.01 and S>=0.02), with the same stratified permutation p-value.
+    Permutations stop early once the count of null statistics at or
+    above the observed one exceeds every level threshold, which cannot
+    change the classification. The audit defaults to B=1999, whose
+    suspect p-gate (0.001) is stricter than the B=499 gate here
+    (0.004); the S and prompt-count gates dominate except at large
+    jitter. Real providers differ in jitter, prompt heterogeneity,
+    top-k size and normalization, so these rates bound this model,
+    not any specific endpoint.
+    """
+    if delta < 0 or not math.isfinite(delta):
+        raise ValueError("delta must be finite and non-negative")
+    if n_per_prompt < 4 or prompts < 4 or runs < 1 or permutations < 19:
+        raise ValueError("need n_per_prompt>=4, prompts>=4 (the LT "
+                         "validity gate), runs>=1, permutations>=19")
+    if jitter_sigma < 0 or not math.isfinite(jitter_sigma):
+        raise ValueError("jitter_sigma must be finite and non-negative")
+    base_logs, shifted_logs = _lt_sim_log_probs(delta, renormalize)
+    vocab = len(base_logs)
+    true_s = sum(abs(a - b) for a, b in zip(shifted_logs, base_logs)) / vocab
+    rng = random.Random(seed)
+    p_suspect = max(0.001, 2.0 / (permutations + 1))
+    # Largest permutation count that can still reach each p-gate.
+    max_ge = -1
+    for ge in range(permutations + 1):
+        p = (1 + ge) / (permutations + 1)
+        if p < 0.01 or p <= p_suspect:
+            max_ge = ge
+    levels = {"compatible": 0, "watch": 0, "suspect": 0, "strong": 0}
+    s_values = []
+    for _run in range(runs):
+        prompt_rows = []
+        prompt_s = []
+        for _prompt in range(prompts):
+            target = [[lp + rng.gauss(0.0, jitter_sigma)
+                       for lp in shifted_logs]
+                      for _ in range(n_per_prompt)]
+            reference = [[lp + rng.gauss(0.0, jitter_sigma)
+                          for lp in base_logs]
+                         for _ in range(n_per_prompt)]
+            rows = target + reference
+            cols = list(zip(*rows))
+            totals = [sum(c) for c in cols]
+            s = (sum(abs(2.0 * sum(c[:n_per_prompt]) - t)
+                     for c, t in zip(cols, totals))
+                 / (vocab * n_per_prompt))
+            prompt_rows.append((cols, totals))
+            prompt_s.append(s)
+        observed = sum(prompt_s) / prompts
+        s_values.append(observed)
+        signalling = sum(1 for s in prompt_s if s >= 0.05)
+        if observed < 0.02:
+            levels["compatible"] += 1
+            continue
+        ge = 0
+        for _perm in range(permutations):
+            stat = 0.0
+            for cols, totals in prompt_rows:
+                idx = list(range(2 * n_per_prompt))
+                rng.shuffle(idx)
+                subset = idx[:n_per_prompt]
+                stat += (sum(abs(2.0 * sum(map(c.__getitem__, subset)) - t)
+                             for c, t in zip(cols, totals))
+                         / (vocab * n_per_prompt))
+            if stat / prompts >= observed:
+                ge += 1
+                if ge > max_ge:
+                    break
+        p_value = (1 + ge) / (permutations + 1)
+        if observed >= 0.30 and p_value < 0.01:
+            levels["strong"] += 1
+        elif p_value <= p_suspect and observed >= 0.05 and signalling >= 2:
+            levels["suspect"] += 1
+        elif p_value < 0.01 and observed >= 0.02:
+            levels["watch"] += 1
+        else:
+            levels["compatible"] += 1
+    s_values.sort()
+    suspect_signals = levels["suspect"] + levels["strong"]
+    watch_signals = suspect_signals + levels["watch"]
+    return {
+        "model": "shared top-20 base distribution, target tilted by "
+                 "delta*(0.2+0.08i) nats down the ranking, "
+                 + ("renormalized to base total mass, "
+                    if renormalize else
+                    "NOT renormalized (mock-style sensitivity case), ")
+                 + "iid Gaussian jitter per token, full top-20 both "
+                   "sides, no imputation; LT level rule of "
+                   "logprob_tracking",
+        "delta": delta,
+        "true_S_no_jitter": true_s,
+        "renormalize": renormalize,
+        "jitter_sigma": jitter_sigma,
+        "n_per_prompt_per_side": n_per_prompt,
+        "prompts": prompts,
+        "runs": runs,
+        "permutations": permutations,
+        "seed": seed,
+        "levels": levels,
+        "suspect_or_strong_signals": suspect_signals,
+        "suspect_or_strong_rate": suspect_signals / runs,
+        "suspect_or_strong_wilson95": wilson_interval(suspect_signals, runs),
+        "watch_or_above_signals": watch_signals,
+        "watch_or_above_rate": watch_signals / runs,
+        "watch_or_above_wilson95": wilson_interval(watch_signals, runs),
+        "median_S": s_values[len(s_values) // 2],
+        "mean_S": sum(s_values) / len(s_values),
+    }

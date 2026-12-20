@@ -25,7 +25,8 @@ SCENARIOS = (
     "quantized-q8", "quantized-q4", "quantized-q2",
     "truncated", "truncated-head", "truncated-tail", "truncated-middle",
     "hard-cap", "injected", "injected-short", "injected-long",
-    "cache-none", "output-cap-clamp", "reasoning-low", "mixed-routing",
+    "cache-none", "output-cap-clamp", "output-natural-short",
+    "reasoning-low", "mixed-routing",
     "unauthorized", "always-500", "intermittent-429", "flaky-500",
     "malformed-json", "huge-response", "redirect", "model-mismatch",
     "no-usage", "empty", "refusal", "logprob-unnormalized",
@@ -101,9 +102,12 @@ def _pick(rng, dist):
 
 class MockState:
     def __init__(self, scenario: str, seed=None, jitter=None, debug=False,
-                 require_auth=None):
+                 require_auth=None, mixed_rate=0.25):
         if scenario not in SCENARIOS:
             raise ValueError(f"unknown scenario {scenario!r}, expected {SCENARIOS}")
+        if not 0.0 <= mixed_rate <= 1.0:
+            raise ValueError("mixed_rate must be between 0 and 1")
+        self.mixed_rate = mixed_rate
         self.scenario = scenario
         if seed is None:
             seed = int(hashlib.sha256(scenario.encode()).hexdigest()[:8], 16)
@@ -256,7 +260,8 @@ def make_handler(state: MockState):
                                    f"{CONTEXT_LIMITS[sc]}", "context_length_exceeded")
 
             effective = sc
-            if sc == "mixed-routing" and state.rng.random() < 0.25:
+            if sc == "mixed-routing" \
+                    and state.rng.random() < state.mixed_rate:
                 effective = "substitution"
             content, tool_calls = self._answer(req, prompt, effective)
             if sc == "empty":
@@ -264,10 +269,23 @@ def make_handler(state: MockState):
             finish = "tool_calls" if tool_calls else "stop"
             if sc == "refusal":
                 content, finish = "", "content_filter"
+            if "enumerate" in prompt.lower() and not tool_calls \
+                    and sc not in ("empty", "refusal"):
+                # Long-generation probe target: one integer per line,
+                # roughly one token per integer, until the effective
+                # cap. output-natural-short instead ends the sequence
+                # early with finish_reason=stop at a varying length,
+                # like a model that simply declines to go on forever;
+                # that must not be read as a clamp.
+                if sc == "output-natural-short":
+                    count = state.rng.randrange(80, 320)
+                    content = "\n".join(str(i) for i in range(1, count + 1))
+                    finish = "stop"
+                else:
+                    count = max(1, int(max_tokens))
+                    content = "\n".join(str(i) for i in range(1, count + 1))
+                    finish = "length"
             completion_tokens = count_tokens(content) if content else 8
-            if sc == "output-cap-clamp" and "enumerate" in prompt.lower():
-                completion_tokens = OUTPUT_CAPS[sc]
-                finish = "length"
             # Cache: hash a fixed 8192-char prefix block, so hot1/hot2
             # (same long prefix, different short suffix) hit, while the
             # negative control (nonce changed at the head) does not.
@@ -359,9 +377,10 @@ def make_handler(state: MockState):
 
 
 def serve(scenario: str, host: str = "127.0.0.1", port: int = 0, seed=None,
-          jitter=None, debug=False, require_auth=None) -> ThreadingHTTPServer:
+          jitter=None, debug=False, require_auth=None,
+          mixed_rate=0.25) -> ThreadingHTTPServer:
     state = MockState(scenario, seed=seed, jitter=jitter, debug=debug,
-                      require_auth=require_auth)
+                      require_auth=require_auth, mixed_rate=mixed_rate)
     server = ThreadingHTTPServer((host, port), make_handler(state))
     server.daemon_threads = True
     server.mock_state = state
