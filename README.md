@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-green)
 ![License](https://img.shields.io/badge/license-MIT-purple)
-![Version](https://img.shields.io/badge/version-0.10.0-yellow)
+![Version](https://img.shields.io/badge/version-0.11.0-yellow)
 ![Evidence](https://img.shields.io/badge/evidence-bounded-orange)
 
 **Is that API really serving the model it claims?** LLM Audit Forge audits an
@@ -16,7 +16,7 @@ provenance, reliability - each `compatible`, `suspect`,
 score-as-verdict. Without a reference, or when either side mostly fails,
 identity is inconclusive, never compatible.
 
-**Version 0.10.0, pre-1.0.** The P0 defects from the independent
+**Version 0.11.0, pre-1.0.** The P0 defects from the independent
 adversarial review (reference-side logprob violations condemning the
 target, a mock cache that never hit, a bypassable dollar cap, crashes
 on atypical provider payloads, echoed-key leakage, output preflight,
@@ -24,7 +24,18 @@ context judged in words) are fixed with acceptance tests. The P1
 items that need no GPU are now implemented and measured: LT power
 simulation, output-clamp detection, a mixed-routing lower-bound
 estimator, and precise receipt/referee limits (documented, not
-simulated). Still missing before any 1.0.0 label: 1,000-run and
+simulated). Lot A upstream execution (20 Dec 2026): HoneyMeta/ccfingerprint
+(commit a8913cf, MIT) was installed and executed in isolation,
+194/194 upstream tests passing, with seeded tasks independently
+recomputed and median reasoning tokens separating its healthy mock
+(2,667) from its degraded mock (6). Reasoning-v2 reimplements only
+that generator identity, task-set hash, Wilson interval and
+descriptive token medians. The other three lot A repositories
+(ToseaAI/llm-fingerprint-detector, Mohamed7415/fpverify,
+timothee-chauvin/track-llm-apis) were not executed in this pass:
+a platform execution-risk check blocked their cloned content, so
+nothing from them is claimed as tested or integrated. Still missing
+before any 1.0.0 label: those three executions, 1,000-run and
 multi-seed specificity simulations and any real-provider validation,
 so this is not labelled 1.0.0.
 
@@ -87,6 +98,14 @@ so this is not labelled 1.0.0.
   is close to the reference. It quantifies, it does not change any
   verdict on its own, and it uses fingerprint labels only (no LT
   mixture is fitted).
+- 🧮 Reasoning-v2: seeded procedural tasks with independently
+  recomputed answers, a generator identifier that changes when the
+  task set or scoring changes, a SHA-256 task-set hash so two saved
+  reports can prove they used identical problems, Wilson 95%
+  accuracy intervals, and median reasoning/completion tokens when
+  the provider reports them. Token medians are descriptive only and
+  never change a verdict; absent reasoning-token reporting is
+  `null`, never zero.
 - 💾 Cache: long nonce prefix (different nonce per side),
   cold/hot/hot/negative-control sequence, multi-format cached-token
   reading. Absence of cache is flagged only if a cache discount is
@@ -288,7 +307,7 @@ bounding nothing.
 ## 🧪 Tests and validation
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v   # 103 tests, ~100 s
+PYTHONPATH=src python3 -m unittest discover -s tests -v   # 106 tests, ~100 s
 PYTHONPATH=src python3 examples/validation.py --out validation.json
 ```
 
@@ -320,6 +339,8 @@ be read as cryptographic proof.
 
 Methods reimplemented from public literature: single-token fingerprinting,
 logprob tracking (Chauvin et al., arXiv:2512.03816), tokenizer and
-infrastructure probes, verifiable-inference receipts. No upstream code is
-vendored; some upstream projects had no licence, so only published method
-descriptions were used.
+infrastructure probes, verifiable-inference receipts, and the seeded-task
+generator identity plus descriptive reasoning-token medians observed by
+executing HoneyMeta/ccfingerprint (MIT, commit a8913cf) in isolation.
+No upstream code is vendored or copied; some upstream projects had no
+licence, so only published method descriptions were used for those.

@@ -35,9 +35,12 @@ from . import __version__
 from .logprobs import logprob_tracking, parse_top_logprobs
 from .stats import (aa_floor, bootstrap_jsd_ci, holm_adjust, jsd_counts,
                     mixture_lower_bound, normalize_answer, permutation_jsd,
-                    stratified_permutation_jsd)
+                    stratified_permutation_jsd, wilson_interval)
 
-BATTERY_VERSION = "fingerprint-v2+lt-v1+output-clamp-v1+mixed-bound-v1"
+BATTERY_VERSION = "fingerprint-v2+lt-v1+output-clamp-v1+mixed-bound-v1+reasoning-v2"
+REASONING_GENERATOR_SPEC = "reasoning-v2:a[11,98]+b[3,18]*c[3,18]:exact-number"
+REASONING_GENERATOR_ID = hashlib.sha256(
+    REASONING_GENERATOR_SPEC.encode()).hexdigest()[:16]
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 HEADER_WHITELIST = {"server", "x-request-id", "retry-after",
                     "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
@@ -1358,13 +1361,44 @@ def cache_billing_verdict(cache_target, cache_ref, discount_claimed):
 
 
 
+def _reasoning_tokens_of(obs):
+    usage = _usage_of(obs) or {}
+    details = usage.get("completion_tokens_details")
+    candidates = []
+    if isinstance(details, dict):
+        candidates.append(details.get("reasoning_tokens"))
+    candidates.append(usage.get("reasoning_tokens"))
+    for value in candidates:
+        if _is_number(value) and value >= 0:
+            return float(value)
+    return None
+
+
 def probe_reasoning(target, reference, n, seed, records):
+    """Seeded procedural tasks, independently recomputed answers.
+
+    Lot A execution of HoneyMeta/ccfingerprint (MIT, commit a8913cf)
+    showed the value of a generator identifier that changes when the
+    task set or scoring changes, plus median reasoning-token reporting
+    beside accuracy. Reimplemented here: token medians are descriptive
+    only and never change a verdict, because providers report them
+    inconsistently. The task-set hash lets two saved reports prove
+    they used the identical seeded problems before any comparison.
+    """
     rng = random.Random(seed + 1700)
     problems = [(rng.randrange(11, 99), rng.randrange(3, 19),
                  rng.randrange(3, 19)) for _ in range(n)]
-    scores = {}
+    task_set = hashlib.sha256(json.dumps(
+        problems, separators=(",", ":")).encode()).hexdigest()
+    scores = {"generator_id": REASONING_GENERATOR_ID,
+              "generator_spec": REASONING_GENERATOR_SPEC,
+              "task_set_sha256": task_set,
+              "tasks": n,
+              "token_medians_descriptive_only": True}
     for side, client in (("target", target), ("reference", reference)):
         correct = valid = 0
+        reasoning_tokens = []
+        completion_tokens = []
         for a, b, c in problems:
             obs = client.ask(f"Compute {a} + {b} * {c}. Answer only the number.",
                              temperature=0, max_tokens=16)
@@ -1373,8 +1407,27 @@ def probe_reasoning(target, reference, n, seed, records):
                 valid += 1
                 if content_of(obs).strip() == str(a + b * c):
                     correct += 1
-        scores[side] = {"correct": correct, "valid": valid,
-                        "accuracy": correct / valid if valid else None}
+                rt = _reasoning_tokens_of(obs)
+                if rt is not None:
+                    reasoning_tokens.append(rt)
+                usage = _usage_of(obs) or {}
+                ct = usage.get("completion_tokens")
+                if _is_number(ct) and ct >= 0:
+                    completion_tokens.append(float(ct))
+        lo, hi = wilson_interval(correct, valid) if valid else (None, None)
+        scores[side] = {
+            "correct": correct, "valid": valid,
+            "accuracy": correct / valid if valid else None,
+            "accuracy_wilson_95": [lo, hi],
+            "median_reasoning_tokens": (
+                statistics.median(reasoning_tokens)
+                if reasoning_tokens else None),
+            "reasoning_tokens_reported": len(reasoning_tokens),
+            "median_completion_tokens": (
+                statistics.median(completion_tokens)
+                if completion_tokens else None),
+            "completion_tokens_reported": len(completion_tokens),
+        }
     return scores
 
 
