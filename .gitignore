@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.env
+*.key
+*.pem
+dist/
+build/
+*.egg-info/
+report.json
+report.md
