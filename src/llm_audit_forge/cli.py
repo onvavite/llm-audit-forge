@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import tempfile
+import urllib.parse
 
 from .audit import (OUTPUT_PROBE_CAP_TOKENS, Client, audit, redact,
                     render_markdown, validate_base_url)
@@ -78,6 +79,11 @@ def _preflight_outputs(out, markdown, force):
 
 
 def _key(env_name):
+    """Key from the *named* environment variable only.
+
+    There is deliberately no fallback to OPENAI_API_KEY or any generic
+    variable: an unnamed key must never be sent to a supplied base URL.
+    """
     if not env_name:
         return None
     value = os.environ.get(env_name)
@@ -85,6 +91,44 @@ def _key(env_name):
         raise ValueError(f"environment variable {env_name} is missing or empty; "
                          "refusing to audit without the named key")
     return value
+
+
+# Generic provider key variables and the only hosts they may be sent to
+# without an explicit override. Naming one of these for a third-party
+# base URL is exactly the silent-fallback accident, made explicit.
+_GENERIC_KEY_HOSTS = {
+    "OPENAI_API_KEY": {"api.openai.com"},
+    "ANTHROPIC_API_KEY": {"api.anthropic.com"},
+    "OPENROUTER_API_KEY": {"openrouter.ai"},
+    "GEMINI_API_KEY": {"generativelanguage.googleapis.com"},
+    "GOOGLE_API_KEY": {"generativelanguage.googleapis.com"},
+    "NVIDIA_API_KEY": {"integrate.api.nvidia.com"},
+    "HF_TOKEN": {"huggingface.co"},
+    "API_KEY": set(),
+    "FP_API_KEY": set(),
+    "LLM_FINGERPRINT_API_KEY": set(),
+}
+
+
+def _check_generic_key_env(env_name, base_url, allow_generic):
+    if not env_name or allow_generic:
+        return
+    hosts = _GENERIC_KEY_HOSTS.get(env_name)
+    if hosts is None:
+        return
+    host = urllib.parse.urlsplit(base_url).hostname or ""
+    loopback = host == "localhost"
+    if not loopback:
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = False
+    if loopback or host in hosts:
+        return
+    raise ValueError(
+        f"refusing to send generic key variable {env_name} to "
+        f"non-matching host {host}; name a dedicated variable for this "
+        "endpoint, or pass --allow-generic-key-env if this is intended")
 
 
 def main(argv=None) -> int:
@@ -111,10 +155,26 @@ def main(argv=None) -> int:
     a.add_argument("--reference-base-url", default=None)
     a.add_argument("--reference-model", default=None)
     a.add_argument("--reference-api-key-env", default=None)
+    # Literal keys are accepted by the parser only so they can be
+    # refused with a clear usage error (never echoed): shell history
+    # and process lists leak them.
+    a.add_argument("--api-key", default=None, help=argparse.SUPPRESS)
+    a.add_argument("--reference-api-key", default=None,
+                   help=argparse.SUPPRESS)
+    a.add_argument("--allow-generic-key-env", action="store_true",
+                   help="allow a generic key variable (OPENAI_API_KEY "
+                        "etc.) to be sent to a non-matching host")
     a.add_argument("--samples", type=int, default=100,
                    help="fingerprint samples per prompt per side (10-2000; "
                         "identity needs >=30 valid)")
     a.add_argument("--lt-samples", type=int, default=16)
+    a.add_argument("--top-logprobs", type=int, default=20,
+                   help="requested top-k per LT row, 2-20; set it to the "
+                        "provider ceiling instead of asking for 20 and "
+                        "misreading a cap as degraded logprobs")
+    a.add_argument("--no-early-stop", action="store_true",
+                   help="disable sequential e-process early stopping of "
+                        "fingerprint collection at the strong gate")
     a.add_argument("--seed", type=int, default=20261220)
     a.add_argument("--price-input", type=float, default=0.0,
                    help="USD per 1M input tokens; 0 = unknown")
@@ -151,6 +211,10 @@ def main(argv=None) -> int:
         if not loopback:
             print("mock refuses non-loopback bind", file=sys.stderr)
             return USAGE
+        if args.seed is not None and args.seed < 0:
+            print("usage error: --seed must be non-negative",
+                  file=sys.stderr)
+            return USAGE
         if not 0 <= args.port <= 65535:
             print("usage error: --port out of range", file=sys.stderr)
             return USAGE
@@ -176,6 +240,16 @@ def main(argv=None) -> int:
         return 0
 
     try:
+        if args.api_key is not None or args.reference_api_key is not None:
+            raise ValueError(
+                "literal API keys on the command line are refused "
+                "(shell history and process lists leak them); use "
+                "--api-key-env / --reference-api-key-env naming an "
+                "environment variable")
+        if args.seed <= 0:
+            raise ValueError("--seed must be a positive integer")
+        if not 2 <= args.top_logprobs <= 20:
+            raise ValueError("--top-logprobs must be between 2 and 20")
         if not 10 <= args.samples <= 2000:
             raise ValueError("--samples must be between 10 and 2000")
         if not 0 <= args.lt_samples <= 200:
@@ -206,6 +280,12 @@ def main(argv=None) -> int:
         validate_base_url(args.base_url, allow_http=args.allow_http)
         if args.reference_base_url:
             validate_base_url(args.reference_base_url, allow_http=args.allow_http)
+        _check_generic_key_env(args.api_key_env, args.base_url,
+                               args.allow_generic_key_env)
+        if args.reference_base_url:
+            _check_generic_key_env(args.reference_api_key_env,
+                                   args.reference_base_url,
+                                   args.allow_generic_key_env)
         target_key = _key(args.api_key_env)
         reference_key = _key(args.reference_api_key_env)
         for _k in (target_key, reference_key):
@@ -276,6 +356,13 @@ def main(argv=None) -> int:
                 planned + replication_reserve + lt_formal_reserve
                 + output_clamp_reserve,
             "context_sizes_words": ctx_sizes,
+            "top_logprobs": args.top_logprobs,
+            "sequential_early_stop": not args.no_early_stop,
+            "early_stop_note": ("fingerprint collection may stop early "
+                                "at the e-process strong gate (wealth "
+                                ">=10000, JSD >=0.12, >=30 pairs/prompt); "
+                                "planned_requests is the maximum"
+                                if not args.no_early_stop else None),
             "max_requests": args.max_requests,
             "max_cost_usd": args.max_cost_usd,
             "worst_case_reserved_cost_usd_approx": worst,
@@ -319,6 +406,8 @@ def main(argv=None) -> int:
                        expect_json=args.expect_json,
                        cache_discount_claimed=args.cache_discount_claimed,
                        lt_samples=args.lt_samples,
+                       top_logprobs=args.top_logprobs,
+                       sequential_early_stop=not args.no_early_stop,
                        max_requests=args.max_requests,
                        max_cost_usd=args.max_cost_usd)
     finally:

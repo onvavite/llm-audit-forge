@@ -153,10 +153,15 @@ class VerdictTest(MockCase):
         self.assertEqual(rep["axes"]["identity"]["verdict"], "compatible")
 
     def test_substitution_strong_after_replication(self):
+        # Since 0.12.0 the sequential e-process strong gate stops
+        # fingerprint collection early (anytime alpha 0.0001 plus
+        # JSD >= 0.12), which replaces the replication lot for this
+        # scenario; the verdict is unchanged, requests are fewer.
         rep = self.run_audit("substitution")
         self.assertEqual(rep["verdict"], "strongly incompatible", rep["flags"])
-        self.assertTrue(rep["axes"]["identity"]["replication"]
-                        ["signal_replicated"])
+        eproc = rep["probes"]["sequential_eprocess"]
+        self.assertTrue(eproc["stopped_early"])
+        self.assertGreaterEqual(eproc["peak_wealth"], 10000)
 
     def test_quantized_suspect_via_lt(self):
         rep = self.run_audit("quantized")

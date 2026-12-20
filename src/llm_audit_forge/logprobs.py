@@ -41,6 +41,35 @@ def _content_text(message):
     return ""
 
 
+def logprob_shape(body):
+    """Which wire shape carries the top-k: "chat", "completions" or None.
+
+    The two shapes are both parsed, but they are not the same protocol:
+    an audit whose target answers in one shape and whose reference
+    answers in the other did not run an identical protocol on both
+    sides, so the audit caps identity below compatible in that case
+    (a protocol mismatch must not produce a match verdict).
+    """
+    if not isinstance(body, dict):
+        return None
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices \
+            or not isinstance(choices[0], dict):
+        return None
+    lp = choices[0].get("logprobs")
+    if not isinstance(lp, dict):
+        return None
+    content_lp = lp.get("content")
+    if isinstance(content_lp, list) and content_lp \
+            and isinstance(content_lp[0], dict) \
+            and isinstance(content_lp[0].get("top_logprobs"), list):
+        return "chat"
+    raw = lp.get("top_logprobs")
+    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+        return "completions"
+    return None
+
+
 def parse_top_logprobs(body):
     """Extract first-token top-k as {token: logprob} from known shapes.
 

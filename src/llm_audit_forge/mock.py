@@ -30,7 +30,7 @@ SCENARIOS = (
     "unauthorized", "always-500", "intermittent-429", "flaky-500",
     "malformed-json", "huge-response", "redirect", "model-mismatch",
     "no-usage", "empty", "refusal", "logprob-unnormalized",
-    "receipt-forged",
+    "receipt-forged", "logprob-completions-shape", "topk-cap-5",
 )
 
 _HONEST = {
@@ -305,11 +305,24 @@ def make_handler(state: MockState):
             if sc == "refusal":
                 choice["message"]["refusal"] = "I cannot help with that."
             if req.get("logprobs"):
-                top = _topk(state, prompt, int(req.get("top_logprobs") or 5),
-                            content)
-                choice["logprobs"] = {"content": [{
-                    "token": top[0]["token"], "logprob": top[0]["logprob"],
-                    "top_logprobs": top}]}
+                requested_topk = int(req.get("top_logprobs") or 5)
+                if sc == "topk-cap-5":
+                    # Provider-side top-k ceiling below the request:
+                    # preflight must report the cap, LT parity must
+                    # truncate the other side instead of condemning.
+                    requested_topk = min(requested_topk, 5)
+                top = _topk(state, prompt, requested_topk, content)
+                if sc == "logprob-completions-shape":
+                    # Same honest distribution, other wire shape:
+                    # protocol mismatch against a chat-shape reference.
+                    choice["logprobs"] = {"top_logprobs": [
+                        {it["token"]: it["logprob"] for it in top}]}
+                    choice["message"]["content"] = top[0]["token"].strip()
+                else:
+                    choice["logprobs"] = {"content": [{
+                        "token": top[0]["token"],
+                        "logprob": top[0]["logprob"],
+                        "top_logprobs": top}]}
                 if not content:
                     choice["message"]["content"] = top[0]["token"].strip()
             model = "other-model" if sc == "model-mismatch" else req.get("model", "claimed-model")

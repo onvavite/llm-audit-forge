@@ -27,7 +27,7 @@ from llm_audit_forge import __version__
 from llm_audit_forge.audit import Client, audit
 from llm_audit_forge.logprobs import simulate_logprob_power
 from llm_audit_forge.mock import serve
-from llm_audit_forge.stats import simulate_jsd
+from llm_audit_forge.stats import simulate_eprocess, simulate_jsd
 
 SEED = 20261220
 
@@ -63,6 +63,8 @@ def demo(scenario, seed=2, ref="honest", ref_seed=1, **kw):
         lt = rep["probes"]["logprob_tracking"]
         fp = rep["probes"]["fingerprint"]
         mixed = rep["probes"].get("mixed_routing") or {}
+        eproc = rep["probes"].get("sequential_eprocess") or {}
+        protocol = rep["probes"].get("protocol") or {}
         limits = rep["probes"].get("limits") or {}
         return {
             "scenario": scenario, "reference": ref,
@@ -77,6 +79,12 @@ def demo(scenario, seed=2, ref="honest", ref_seed=1, **kw):
                 "incompatible_proportion_lower_bound"),
             "mixed_lower_bound_ci95": mixed.get("lower_bound_ci95"),
             "limits_verdict": limits.get("verdict"),
+            "eprocess_peak_wealth": eproc.get("peak_wealth"),
+            "eprocess_pairs": eproc.get("pairs"),
+            "eprocess_stopped_early": eproc.get("stopped_early"),
+            "protocol_mismatch": protocol.get("protocol_mismatch"),
+            "observed_topk_median": protocol.get(
+                "observed_topk_median"),
             "flags": rep["flags"],
             "requests_used": rep["budget"]["requests_used"],
         }
@@ -137,6 +145,15 @@ def main():
                                      seed=SEED + 100 + i, **kw)
         for i, (name, kw) in enumerate(lt_points.items())
     }
+    # E-process calibration/power: 3 prompts sharing one base
+    # distribution, 60 pairs per prompt (180 pairs), anytime crossing
+    # of wealth 100 / 1000 / 10000. See simulate_eprocess for the model.
+    eprocess_simulations = {
+        name: simulate_eprocess(jsd, runs=args.runs, seed=SEED + 200 + i)
+        for i, (name, jsd) in enumerate((
+            ("aa_jsd0", 0.0), ("power_jsd0.02", 0.02),
+            ("power_jsd0.05", 0.05), ("power_jsd0.10", 0.10)))
+    }
     demos = []
     if not args.skip_demos:
         demos = [
@@ -160,6 +177,8 @@ def main():
             demo("honest", seed=42, ref_seed=7, claimed_output=8192),
             demo("output-natural-short", claimed_output=8192),
             demo("mixed-routing", samples=100),
+            demo("logprob-completions-shape", seed=42, ref_seed=7),
+            demo("topk-cap-5", seed=42, ref_seed=7),
         ]
     result = {
         "tool_version": __version__,
@@ -172,6 +191,7 @@ def main():
         "base_distribution": [0.40, 0.25, 0.20, 0.15],
         "simulations": simulations,
         "lt_simulations": lt_simulations,
+        "eprocess_simulations": eprocess_simulations,
         "mock_demos": demos,
         "elapsed_s": round(time.time() - started, 1),
     }

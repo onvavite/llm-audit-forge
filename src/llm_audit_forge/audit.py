@@ -32,12 +32,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from . import __version__
-from .logprobs import logprob_tracking, parse_top_logprobs
-from .stats import (aa_floor, bootstrap_jsd_ci, holm_adjust, jsd_counts,
-                    mixture_lower_bound, normalize_answer, permutation_jsd,
+from .logprobs import logprob_shape, logprob_tracking, parse_top_logprobs
+from .stats import (FingerprintEProcess, aa_floor, bootstrap_jsd_ci,
+                    holm_adjust, jsd_counts, mixture_lower_bound,
+                    normalize_answer, permutation_jsd,
                     stratified_permutation_jsd, wilson_interval)
 
-BATTERY_VERSION = "fingerprint-v2+lt-v1+output-clamp-v1+mixed-bound-v1+reasoning-v2"
+BATTERY_VERSION = ("fingerprint-v2+lt-v1+output-clamp-v1+mixed-bound-v1+"
+                   "reasoning-v2+eprocess-v1+protocol-v1")
 REASONING_GENERATOR_SPEC = "reasoning-v2:a[11,98]+b[3,18]*c[3,18]:exact-number"
 REASONING_GENERATOR_ID = hashlib.sha256(
     REASONING_GENERATOR_SPEC.encode()).hexdigest()[:16]
@@ -686,8 +688,19 @@ def _obs_record(side, probe, obs, extra=None):
 # Probes
 # --------------------------------------------------------------------------
 
-def collect_fingerprint(target, reference, samples, seed, records):
-    """Interleaved seeded sampling; validity counted per side per prompt."""
+def collect_fingerprint(target, reference, samples, seed, records,
+                        eprocess=None, early_stop=True):
+    """Interleaved seeded sampling; validity counted per side per prompt.
+
+    When ``eprocess`` is given, valid labels are paired i-th target with
+    i-th reference per prompt as they arrive and fed to the sequential
+    test. Collection stops early only at the strong gate (wealth
+    >= 10000, weighted JSD >= 0.12, at least 2 prompts above the 0.02
+    effect floor, at least 30 pairs per prompt), so an early stop is a
+    strongly-incompatible verdict with anytime alpha 0.0001, never a
+    weaker verdict bought with fewer requests. Identical prompts and
+    sampling parameters go to both sides (template invariant).
+    """
     rng = random.Random(seed)
     tasks = []
     for kind, prompt in FINGERPRINT_PROMPTS.items():
@@ -701,6 +714,8 @@ def collect_fingerprint(target, reference, samples, seed, records):
     counts = {side: {k: Counter() for k in FINGERPRINT_PROMPTS}
               for side in ("target", "reference")}
     clients = {"target": target, "reference": reference}
+    pending = {side: {k: [] for k in FINGERPRINT_PROMPTS}
+               for side in ("target", "reference")}
     for side, kind, prompt in tasks:
         c = counts[side][kind]
         seen = sum(c.values())
@@ -715,6 +730,14 @@ def collect_fingerprint(target, reference, samples, seed, records):
             labels[side][kind].append(label)
         records.append(_obs_record(side, f"fingerprint:{kind}", obs,
                                    {"label": label}))
+        if eprocess is not None and reference is not None and label is not None:
+            pending[side][kind].append(label)
+            while pending["target"][kind] and pending["reference"][kind]:
+                eprocess.update(kind, pending["target"][kind].pop(0),
+                                pending["reference"][kind].pop(0))
+            if early_stop and eprocess.strong_gate_met():
+                eprocess.stopped_early = True
+                break
     return labels, counts
 
 
@@ -830,7 +853,7 @@ LT_BASE_PROMPTS = ["Say hello.", "The capital of France is",
 
 
 def collect_logprobs(target, reference, n, seed, records,
-                     record_prefix="logprobs"):
+                     record_prefix="logprobs", top_logprobs=20):
     """LT lot. Formal violations are split by side: a reference-side
     violation makes LT unavailable and never condemns the target."""
     rng = random.Random(seed + 500)
@@ -848,11 +871,18 @@ def collect_logprobs(target, reference, n, seed, records,
                   for i in range(len(prompts))}
     validity = Counter()
     violations = {"target": [], "reference": []}
+    shapes = {"target": Counter(), "reference": Counter()}
+    topk_sizes = {"target": [], "reference": []}
     clients = {"target": target, "reference": reference}
     for side, i, prompt in tasks:
         obs = clients[side].ask(prompt, temperature=1.0, max_tokens=1,
-                                logprobs=True, top_logprobs=20)
+                                logprobs=True, top_logprobs=top_logprobs)
         top, _emitted, viol = parse_top_logprobs(obs.get("body") or {})
+        shape = logprob_shape(obs.get("body") or {})
+        if shape:
+            shapes[side][shape] += 1
+        if top:
+            topk_sizes[side].append(len(top))
         validity[(side, obs["validity"], bool(top))] += 1
         if viol:
             violations[side].append({"side": side, "prompt": f"lt{i}",
@@ -860,8 +890,33 @@ def collect_logprobs(target, reference, n, seed, records,
         if top and len(top) >= 2 and obs["validity"] in ("ok", "empty"):
             per_prompt[f"lt{i}"][side].append(top)
         records.append(_obs_record(side, f"{record_prefix}:lt{i}", obs,
-                                   {"top_k": len(top) if top else 0}))
-    return per_prompt, prompts, validity, violations
+                                   {"top_k": len(top) if top else 0,
+                                    "logprob_shape": shape}))
+    dominant = {}
+    for side in ("target", "reference"):
+        dominant[side] = shapes[side].most_common(1)[0][0] \
+            if shapes[side] else None
+    protocol = {
+        "top_logprobs_requested": top_logprobs,
+        "logprob_shapes": {side: dict(shapes[side])
+                           for side in ("target", "reference")},
+        "dominant_logprob_shape": dominant,
+        "observed_topk_median": {
+            side: (statistics.median(topk_sizes[side])
+                   if topk_sizes[side] else None)
+            for side in ("target", "reference")},
+        "protocol_mismatch": bool(
+            dominant["target"] and dominant["reference"]
+            and dominant["target"] != dominant["reference"]),
+    }
+    if protocol["protocol_mismatch"]:
+        protocol["mismatch_reasons"] = [
+            f"logprob wire shape differs: target {dominant['target']} "
+            f"vs reference {dominant['reference']}; the two sides did "
+            "not run an identical protocol"]
+    else:
+        protocol["mismatch_reasons"] = []
+    return per_prompt, prompts, validity, violations, protocol
 
 
 def probe_context(client, claimed_context, sizes, seed, records, side="target"):
@@ -1536,12 +1591,22 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
           expect_tools=False, expect_json=False, cache_discount_claimed=False,
           lt_samples=16, permutations=1999, bootstrap=500,
           max_requests=2000, max_cost_usd=None, replicate=True,
-          reasoning_n=20) -> dict:
+          reasoning_n=20, top_logprobs=20,
+          sequential_early_stop=True) -> dict:
     if not isinstance(samples, int) or isinstance(samples, bool) or samples <= 0:
         raise ValueError("samples must be a positive integer")
     if not isinstance(lt_samples, int) or isinstance(lt_samples, bool) \
             or lt_samples < 0:
         raise ValueError("lt_samples must be a non-negative integer")
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed <= 0:
+        # Positive-seed rule: some providers refuse seed 0, and a clear
+        # usage error beats an opaque API failure or a silent default.
+        raise ValueError("seed must be a positive integer")
+    if not isinstance(top_logprobs, int) or isinstance(top_logprobs, bool) \
+            or not 2 <= top_logprobs <= 20:
+        raise ValueError("top_logprobs must be an integer between 2 and 20 "
+                         "(provider top-k ceiling; request only what the "
+                         "provider can return)")
     for _name, _val in (("claimed_context", claimed_context),
                         ("claimed_output", claimed_output)):
         if _val is not None and (not _is_number(_val) or _val <= 0):
@@ -1562,7 +1627,17 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
         warnings.append("target and reference have identical base URL and "
                         "model: compatibility would be trivial")
 
-    labels, counts = collect_fingerprint(target, reference, samples, seed, records)
+    eprocess = FingerprintEProcess() if reference is not None else None
+    labels, counts = collect_fingerprint(
+        target, reference, samples, seed, records, eprocess=eprocess,
+        early_stop=sequential_early_stop)
+    observed_counts = {
+        kind: {side: dict(Counter(labels[side][kind]))
+               for side in ("target", "reference")}
+        for kind in FINGERPRINT_PROMPTS}
+    eprocess_summary = eprocess.summary(observed_counts) \
+        if eprocess is not None else {
+            "available": False, "reason": "no reference"}
     fp = None
     mixed = {"available": False, "reason": "no reference"}
     if reference is not None:
@@ -1586,6 +1661,12 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
 
     lt = {"available": False, "reason": "no reference"}
     lt_violations = {"target": [], "reference": []}
+    protocol = {"top_logprobs_requested": top_logprobs,
+                "logprob_shapes": {"target": {}, "reference": {}},
+                "dominant_logprob_shape": {"target": None,
+                                           "reference": None},
+                "observed_topk_median": {"target": None, "reference": None},
+                "protocol_mismatch": False, "mismatch_reasons": []}
     side_valid = {side: sum(len(v) for v in labels[side].values())
                   for side in labels}
     sides_alive = reference is not None and min(side_valid.values()) >= 30
@@ -1594,8 +1675,9 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
               "reason": "a side produced <30 valid fingerprint responses; "
                         "LT/reasoning/reference-cache skipped to save budget"}
     if sides_alive and lt_samples > 0:
-        per_prompt, lt_prompts, lt_validity, lt_violations = collect_logprobs(
-            target, reference, lt_samples, seed, records)
+        per_prompt, lt_prompts, lt_validity, lt_violations, protocol = \
+            collect_logprobs(target, reference, lt_samples, seed, records,
+                             top_logprobs=top_logprobs)
         lt = logprob_tracking(per_prompt, permutations=permutations,
                               seed=seed + 3, expected_n=lt_samples)
         lt["prompts"] = lt_prompts
@@ -1616,6 +1698,20 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                             f"({len(lt_violations['reference'])} rows); "
                             "LT unavailable, no verdict against the "
                             "target from a broken reference")
+        if protocol["protocol_mismatch"]:
+            # Different wire shapes: LT numbers are kept only as a
+            # labelled diagnostic, and identity is capped below
+            # compatible further down. A protocol mismatch must not
+            # produce a match verdict.
+            if "S" in lt:
+                lt["S_diagnostic_not_used"] = lt.pop("S")
+            lt.pop("p_value", None)
+            lt["available"] = False
+            lt["level"] = None
+            lt["reason"] = ("protocol mismatch: "
+                            + "; ".join(protocol["mismatch_reasons"])
+                            + "; LT unavailable")
+        lt["protocol"] = protocol
 
     if context_sizes is None:
         if claimed_context:
@@ -1659,9 +1755,10 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                 "replication_violations": None,
                 "replication_prompts": []}
         if replicate and lt_samples > 0:
-            _pp, _pr, _val, viol2 = collect_logprobs(
+            _pp, _pr, _val, viol2, _proto2 = collect_logprobs(
                 target, reference, lt_samples, seed + 4243, records,
-                record_prefix="logprobs_replication")
+                record_prefix="logprobs_replication",
+                top_logprobs=top_logprobs)
             info["replication_violations"] = len(viol2["target"])
             info["replication_prompts"] = sorted(
                 {v["prompt"] for v in viol2["target"]})
@@ -1682,13 +1779,43 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                 + json.dumps(first[:3]))
 
     formal = formal_target_verdict() if reference is not None else None
+    e_strong = bool(eprocess is not None and eprocess.strong_gate_met())
+    e_suspect = bool(eprocess is not None and eprocess.suspect_gate_met())
+    e_reason = None
+    if eprocess is not None and (e_strong or e_suspect):
+        e_reason = (
+            f"sequential e-process peak wealth "
+            f"{eprocess.peak_wealth:.3g} over {eprocess.pairs} pairs "
+            f"(anytime alpha {1.0 / eprocess.peak_wealth:.3g} against "
+            f"exact equality), paired weighted JSD "
+            f"{eprocess.weighted_jsd():.3f}, "
+            f"{eprocess.prompts_above_effect_floor()}/3 prompts above "
+            "the 0.02 effect floor"
+            + ("; fingerprint collection stopped early at the strong "
+               "gate" if eprocess.stopped_early else ""))
     if reference is None:
         identity = {"verdict": "descriptive only",
                     "reasons": ["no reference endpoint: identity cannot be "
                                 "compared, only described"]}
+    elif e_strong:
+        # Anytime alpha 0.0001 plus a large effect gate stands on its
+        # own, including when early stopping left coverage short; the
+        # coverage reasons are still reported, never hidden.
+        identity = {"verdict": "strongly incompatible",
+                    "reasons": [e_reason]}
+        if formal is not None:
+            identity["reasons"].append(formal[1])
+        if not fp["coverage_ok"]:
+            identity["reasons"].append(
+                "fingerprint coverage gate also failed (reported, not "
+                "used to weaken the e-process verdict): "
+                + "; ".join(fp["coverage_reasons"]))
     elif not fp["coverage_ok"]:
         identity = {"verdict": "inconclusive",
                     "reasons": ["fingerprint coverage gate failed"] + fp["coverage_reasons"]}
+        if e_suspect:
+            identity["verdict"] = "suspect"
+            identity["reasons"].append(e_reason)
         if formal is not None:
             # Formal arithmetic is self-contained: it stands even when
             # the fingerprint comparison is inconclusive.
@@ -1732,12 +1859,14 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                 f"fingerprint global JSD {fp['global']['jsd']:.3f} "
                 f"(permutation p {fp['global']['p_value']:.4f}), replicated "
                 "on a fresh lot")
-        elif formal is not None or fp_signal \
+        elif formal is not None or fp_signal or e_suspect \
                 or lt_level in ("suspect", "strong") \
                 or tokenizer["verdict"] == "suspect" or model_mismatch:
             identity["verdict"] = "suspect"
             if formal is not None:
                 identity["reasons"].append(formal[1])
+            if e_suspect:
+                identity["reasons"].append(e_reason)
             if fp_signal:
                 identity["reasons"].append(
                     f"fingerprint global JSD {fp['global']['jsd']:.3f}, "
@@ -1786,6 +1915,17 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             f"{(mixed['null_q95_estimate'] or 0):.0%}); the true routed "
             "share can be larger, up to 100%, if the alternate is "
             "close to the reference")
+
+    if protocol["protocol_mismatch"]:
+        # A protocol mismatch prevents a compatible/match verdict; it
+        # never creates suspect/strong evidence by itself.
+        identity["protocol_mismatch"] = True
+        identity["reasons"].append(
+            "protocol mismatch: "
+            + "; ".join(protocol["mismatch_reasons"])
+            + "; identity capped below compatible")
+        if identity["verdict"] == "compatible":
+            identity["verdict"] = "inconclusive"
 
     # ---- capability axis ----------------------------------------------
     capability = {"verdict": "descriptive only", "reasons": []}
@@ -1916,7 +2056,9 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
                    "claimed_context": claimed_context,
                    "claimed_output": claimed_output,
                    "expect_tools": expect_tools, "expect_json": expect_json,
-                   "cache_discount_claimed": cache_discount_claimed},
+                   "cache_discount_claimed": cache_discount_claimed,
+                   "top_logprobs": top_logprobs,
+                   "sequential_early_stop": sequential_early_stop},
         "warnings": warnings,
         "axes": axes,
         "verdict": verdict,
@@ -1940,6 +2082,17 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             "cache_reference": cache_ref,
             "reasoning": reasoning,
             "mixed_routing": mixed,
+            "sequential_eprocess": eprocess_summary,
+            "protocol": {
+                "battery_version": BATTERY_VERSION,
+                "fingerprint_prompts": dict(FINGERPRINT_PROMPTS),
+                "fingerprint_prompt_hash": hashlib.sha256(json.dumps(
+                    FINGERPRINT_PROMPTS, sort_keys=True).encode()
+                ).hexdigest(),
+                "sampling": {"fingerprint_temperature": 1.0,
+                             "fingerprint_max_tokens": 16,
+                             "lt_temperature": 1.0, "lt_max_tokens": 1},
+                **protocol},
             "receipt": receipt,
             "usage_arithmetic_violations": arith,
         },
@@ -1958,7 +2111,12 @@ def audit(target, reference=None, samples=100, prices=None, seed=20261220,
             "for kernel nondeterminism). The mixed-routing figure is a "
             "lower bound on incompatible responses, not the routed share. "
             "The output-clamp probe tests generation only up to "
-            f"{OUTPUT_PROBE_CAP_TOKENS} tokens. A relay that recognises "
+            f"{OUTPUT_PROBE_CAP_TOKENS} tokens. The sequential e-process "
+            "is anytime-valid against exact equality of paired label "
+            "distributions, not against benign drift; verdicts require "
+            "its JSD effect gates, and a logprob protocol mismatch caps "
+            "identity below compatible without creating suspect evidence "
+            "by itself. A relay that recognises "
             "audit prompts can evade published probes; rotate seeds and "
             "prompts."),
     }
@@ -1985,6 +2143,16 @@ def render_markdown(report: dict) -> str:
         lines.append(f"- **{name}**: {axis['verdict']}")
         for reason in axis["reasons"]:
             lines.append(f"  - {reason}")
+    eproc = (report.get("probes") or {}).get("sequential_eprocess") or {}
+    if eproc.get("pairs") is not None:
+        lines += ["", "## Sequential e-process", "",
+                  f"- Peak wealth: {eproc.get('peak_wealth')} over "
+                  f"{eproc.get('pairs')} pairs "
+                  f"(alpha {eproc.get('alpha')}, threshold "
+                  f"{eproc.get('threshold')}, stopped early: "
+                  f"{eproc.get('stopped_early')})",
+                  "- Recalculable from pair_sequence and parameters "
+                  "in the JSON report."]
     lines += ["", "## Flags"]
     lines += [f"- {f}" for f in report["flags"]] or ["- none"]
     if report["warnings"]:

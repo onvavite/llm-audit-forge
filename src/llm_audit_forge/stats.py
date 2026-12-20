@@ -380,6 +380,220 @@ def mixture_lower_bound(target_by_prompt, reference_by_prompt,
     }
 
 
+class FingerprintEProcess:
+    """Anytime-valid sequential test on paired fingerprint labels.
+
+    Own reimplementation of the e-process idea (no upstream code). The
+    i-th valid target label for a prompt is paired with the i-th valid
+    reference label for the same prompt. For a pair (t, r) with t != r,
+    let odds(x) be a predictable, clipped estimate of how much more
+    target-like than reference-like label x has been on *previous*
+    pairs of this prompt: (target_count[x]+1)/(reference_count[x]+1),
+    clipped to [1/20, 20]. The pair e-variable is
+
+        e = 1 - lam + lam * 2*odds(t) / (odds(t) + odds(r)),
+
+    with lam = 0.5, and e = 1 when t == r. Under the null that target
+    and reference labels for a prompt are iid from one distribution,
+    conditional on the unordered pair {a, b} the two assignments are
+    equally likely and the two e-values average to exactly 1, whatever
+    predictable odds were chosen. The product (wealth) is therefore a
+    test martingale: by Ville's inequality, P(wealth ever reaches
+    1/alpha) <= alpha, at any stopping time. That is the whole
+    guarantee, and its limit matters: the null is *exact* equality, so
+    a persistent benign drift is also rejected given enough pairs.
+    The audit therefore never verdicts on wealth alone: suspect needs
+    peak wealth >= 1000 (anytime alpha 0.001) plus observed JSD above
+    the existing 0.02 effect floor on at least 2 prompts, and the
+    early-stop strong level needs wealth >= 10000 (alpha 0.0001) plus
+    weighted JSD >= 0.12. The alpha = 0.01 threshold (wealth 100) is
+    reported as surveillance only.
+    """
+
+    ALPHA = 0.01
+    THRESHOLD = 100.0
+    SUSPECT_THRESHOLD = 1000.0
+    STRONG_THRESHOLD = 10000.0
+    BETTING_FRACTION = 0.5
+    SMOOTHING = 1.0
+    ODDS_CLIP = 20.0
+
+    def __init__(self):
+        self.wealth = 1.0
+        self.peak_wealth = 1.0
+        self.pairs = 0
+        self.counts = {}  # prompt -> {"target": Counter, "reference": Counter}
+        self.pair_sequence = []  # [prompt, target_label, reference_label]
+        self.crossing_pair = {}
+        self.stopped_early = False
+
+    def _odds(self, prompt, label):
+        sides = self.counts.get(prompt)
+        ct = sides["target"].get(label, 0) if sides else 0
+        cr = sides["reference"].get(label, 0) if sides else 0
+        odds = (ct + self.SMOOTHING) / (cr + self.SMOOTHING)
+        return min(self.ODDS_CLIP, max(1.0 / self.ODDS_CLIP, odds))
+
+    def update(self, prompt, target_label, reference_label):
+        if target_label == reference_label:
+            e_value = 1.0
+        else:
+            ot = self._odds(prompt, target_label)
+            orr = self._odds(prompt, reference_label)
+            raw = 2.0 * ot / (ot + orr)
+            e_value = 1.0 - self.BETTING_FRACTION \
+                + self.BETTING_FRACTION * raw
+        self.wealth *= e_value
+        self.pairs += 1
+        sides = self.counts.setdefault(
+            prompt, {"target": Counter(), "reference": Counter()})
+        sides["target"][target_label] += 1
+        sides["reference"][reference_label] += 1
+        self.pair_sequence.append([prompt, target_label, reference_label])
+        if self.wealth > self.peak_wealth:
+            self.peak_wealth = self.wealth
+        for threshold in (self.THRESHOLD, self.SUSPECT_THRESHOLD,
+                          self.STRONG_THRESHOLD):
+            key = str(int(threshold))
+            if key not in self.crossing_pair and self.wealth >= threshold:
+                self.crossing_pair[key] = self.pairs
+        return e_value
+
+    def per_prompt_jsd(self):
+        return {prompt: jsd_counts(sides["target"], sides["reference"])
+                for prompt, sides in sorted(self.counts.items())}
+
+    def weighted_jsd(self):
+        total = sum(sum(s["target"].values()) for s in self.counts.values())
+        if not total:
+            return 0.0
+        return sum(sum(s["target"].values())
+                   * jsd_counts(s["target"], s["reference"])
+                   for s in self.counts.values()) / total
+
+    def prompts_above_effect_floor(self, floor=0.02, min_pairs=10):
+        return sum(1 for prompt, sides in self.counts.items()
+                   if sum(sides["target"].values()) >= min_pairs
+                   and jsd_counts(sides["target"],
+                                  sides["reference"]) > floor)
+
+    def suspect_gate_met(self):
+        return (self.peak_wealth >= self.SUSPECT_THRESHOLD
+                and self.weighted_jsd() > 0.02
+                and self.prompts_above_effect_floor() >= 2)
+
+    def strong_gate_met(self, min_pairs_per_prompt=30):
+        if not self.counts:
+            return False
+        return (self.peak_wealth >= self.STRONG_THRESHOLD
+                and self.weighted_jsd() >= 0.12
+                and self.prompts_above_effect_floor() >= 2
+                and min(sum(s["target"].values())
+                        for s in self.counts.values())
+                >= min_pairs_per_prompt
+                and len(self.counts) >= 3)
+
+    def summary(self, observed_counts=None):
+        return {
+            "method": "paired-label betting e-process (own "
+                      "reimplementation; predictable clipped odds, "
+                      "betting fraction 0.5, smoothing 1, odds clip 20)",
+            "alpha": self.ALPHA,
+            "threshold": self.THRESHOLD,
+            "suspect_threshold": self.SUSPECT_THRESHOLD,
+            "strong_threshold": self.STRONG_THRESHOLD,
+            "betting_fraction": self.BETTING_FRACTION,
+            "smoothing": self.SMOOTHING,
+            "odds_clip": self.ODDS_CLIP,
+            "wealth": self.wealth,
+            "peak_wealth": self.peak_wealth,
+            "log10_peak_wealth": math.log10(self.peak_wealth)
+            if self.peak_wealth > 0 else None,
+            "pairs": self.pairs,
+            "pairs_per_prompt": {
+                prompt: sum(sides["target"].values())
+                for prompt, sides in sorted(self.counts.items())},
+            "crossing_pair": dict(self.crossing_pair),
+            "stopped_early": self.stopped_early,
+            "weighted_jsd_paired": self.weighted_jsd(),
+            "per_prompt_jsd_paired": self.per_prompt_jsd(),
+            "prompts_jsd_gt_0_02": self.prompts_above_effect_floor(),
+            "suspect_gate_met": self.suspect_gate_met(),
+            "strong_gate_met": self.strong_gate_met(),
+            "observed_counts": observed_counts if observed_counts is not None
+            else {prompt: {side: dict(sides[side])
+                           for side in ("target", "reference")}
+                  for prompt, sides in sorted(self.counts.items())},
+            "paired_counts": {
+                prompt: {side: dict(sides[side])
+                         for side in ("target", "reference")}
+                for prompt, sides in sorted(self.counts.items())},
+            "pair_sequence": [list(pair) for pair in self.pair_sequence],
+            "interpretation": "wealth is anytime-valid against exact "
+                              "equality of the paired label distributions "
+                              "(Ville: P(ever >= 1/alpha) <= alpha). It is "
+                              "not a benign-drift tolerance test: verdicts "
+                              "additionally require the JSD effect gates "
+                              "above. pair_sequence plus the parameters "
+                              "recompute wealth exactly; observed_counts "
+                              "are all valid labels, paired_counts the "
+                              "paired subset",
+        }
+
+
+def simulate_eprocess(true_jsd, pairs_per_prompt=60, prompts=3, runs=200,
+                      seed=20261220, base=(0.40, 0.25, 0.20, 0.15)):
+    """Monte-Carlo calibration/power of the e-process thresholds.
+
+    Model, stated because the numbers mean nothing without it: every
+    prompt shares the same 4-category base distribution, the target is
+    shifted to the stated true JSD by moving mass between the two
+    largest categories, pairs are iid and fed round-robin by prompt.
+    Real prompts differ per prompt and real serving can drift; these
+    rates bound this model only. Crossing is peak wealth reaching the
+    threshold at any pair (anytime), which is the Ville event.
+    """
+    rng = random.Random(seed)
+    cats = [chr(ord("a") + i) for i in range(len(base))]
+    alt = list(base) if true_jsd == 0 else _alt_distribution(
+        list(base), true_jsd)
+    actual = jsd_probs(base, alt)
+    thresholds = (100, 1000, 10000)
+    crossings = {t: 0 for t in thresholds}
+    first_cross_100 = []
+    suspect_gate = 0
+    for _ in range(runs):
+        proc = FingerprintEProcess()
+        for _i in range(pairs_per_prompt):
+            for p in range(prompts):
+                proc.update(f"p{p}",
+                            rng.choices(cats, weights=alt)[0],
+                            rng.choices(cats, weights=base)[0])
+        for t in thresholds:
+            if str(t) in proc.crossing_pair:
+                crossings[t] += 1
+        if "100" in proc.crossing_pair:
+            first_cross_100.append(proc.crossing_pair["100"])
+        if proc.suspect_gate_met():
+            suspect_gate += 1
+    first_cross_100.sort()
+    return {"true_jsd_target": true_jsd, "true_jsd_actual": round(actual, 6),
+            "pairs_per_prompt": pairs_per_prompt, "prompts": prompts,
+            "pairs_total": pairs_per_prompt * prompts, "runs": runs,
+            "seed": seed, "base_distribution": list(base),
+            "crossings": {str(t): {"count": crossings[t],
+                                   "rate": crossings[t] / runs if runs else 0.0,
+                                   "wilson95": wilson_interval(
+                                       crossings[t], runs)}
+                          for t in thresholds},
+            "suspect_gate": {"count": suspect_gate,
+                             "rate": suspect_gate / runs if runs else 0.0,
+                             "wilson95": wilson_interval(suspect_gate, runs)},
+            "median_pairs_to_cross_100": (
+                first_cross_100[len(first_cross_100) // 2]
+                if first_cross_100 else None)}
+
+
 def simulate_jsd(true_jsd, n, runs=200, permutations=99, seed=20261220,
                  base=(0.40, 0.25, 0.20, 0.15), alpha=0.01, effect_floor=0.02):
     """Reproducible Monte-Carlo of the core single-prompt decision rule.

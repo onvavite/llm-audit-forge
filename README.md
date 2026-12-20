@@ -5,7 +5,7 @@
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-green)
 ![License](https://img.shields.io/badge/license-MIT-purple)
-![Version](https://img.shields.io/badge/version-0.11.0-yellow)
+![Version](https://img.shields.io/badge/version-0.12.0-yellow)
 ![Evidence](https://img.shields.io/badge/evidence-bounded-orange)
 
 **Is that API really serving the model it claims?** LLM Audit Forge audits an
@@ -16,28 +16,38 @@ provenance, reliability - each `compatible`, `suspect`,
 score-as-verdict. Without a reference, or when either side mostly fails,
 identity is inconclusive, never compatible.
 
-**Version 0.11.0, pre-1.0.** The P0 defects from the independent
+**Version 0.12.0, pre-1.0.** The P0 defects from the independent
 adversarial review (reference-side logprob violations condemning the
 target, a mock cache that never hit, a bypassable dollar cap, crashes
 on atypical provider payloads, echoed-key leakage, output preflight,
 context judged in words) are fixed with acceptance tests. The P1
-items that need no GPU are now implemented and measured: LT power
+items that need no GPU are implemented and measured: LT power
 simulation, output-clamp detection, a mixed-routing lower-bound
 estimator, and precise receipt/referee limits (documented, not
-simulated). Lot A upstream execution (20 Dec 2026): HoneyMeta/ccfingerprint
-(commit a8913cf, MIT) was installed and executed in isolation,
-194/194 upstream tests passing, with seeded tasks independently
-recomputed and median reasoning tokens separating its healthy mock
-(2,667) from its degraded mock (6). Reasoning-v2 reimplements only
-that generator identity, task-set hash, Wilson interval and
-descriptive token medians. The other three lot A repositories
-(ToseaAI/llm-fingerprint-detector, Mohamed7415/fpverify,
-timothee-chauvin/track-llm-apis) were not executed in this pass:
-a platform execution-risk check blocked their cloned content, so
-nothing from them is claimed as tested or integrated. Still missing
-before any 1.0.0 label: those three executions, 1,000-run and
-multi-seed specificity simulations and any real-provider validation,
-so this is not labelled 1.0.0.
+simulated). Lot A upstream execution (20 Dec 2026):
+HoneyMeta/ccfingerprint (commit a8913cf, MIT) was executed in
+isolation, 194/194 upstream tests passing; reasoning-v2 reimplements
+only its generator identity, task-set hash, Wilson interval and
+descriptive token medians. Lot A3 then executed the other three
+repositories in isolation, no real provider, no paid call, no real
+secret, 0 GPU: Mohamed7415/fpverify (commit bcd60d9, MIT, 55/55
+tests; mock enroll 720 requests, honest PASS in 600 requests at JSD
+0.084 bit, swap FAIL after 41 requests at e-process wealth 125.22,
+threshold 100, alpha 0.01), ToseaAI/llm-fingerprint-detector
+(commit 94dc446, MIT, 44/44 tests, 11 bundled references; same-model
+mock meanJsd 0, different-model meanJsd 1, but a generic
+OPENAI_API_KEY fallback to a supplied base URL, a literal --api-key
+and a match verdict despite protocol mismatch were all observed),
+and timothee-chauvin/track-llm-apis (commit f2d1115, no licence,
+ideas only; 0 tests collectable without torch/CUDA/tokenizer
+downloads). Version 0.12.0 integrates only what those executions
+justified, reimplemented from scratch, no upstream code copied: a
+paired-label betting e-process with early stopping at a strict
+strong gate, recalculable observed counts and pair sequence,
+protocol-mismatch and key-handling guards, positive-seed and top-k
+ceiling preflight. Still missing before any 1.0.0 label: 1,000-run
+and multi-seed specificity simulations and any real-provider
+validation, so this is not labelled 1.0.0.
 
 ## ✦ Method
 
@@ -46,6 +56,23 @@ so this is not labelled 1.0.0.
   ontology (number words EN/FR, colours, punctuation, preambles). Only
   valid observations count; coverage gates (≥30 valid and ≥90% valid per
   prompt) apply to **both** sides.
+- 🎲 Sequential e-process: valid fingerprint labels are paired
+  i-th target with i-th reference per prompt and bet on with
+  predictable clipped odds (betting fraction 0.5). Wealth is a test
+  martingale, anytime-valid against exact equality of the paired
+  distributions (Ville: P(wealth ever reaches 1/alpha) <= alpha;
+  alpha 0.01, threshold 100, reported as surveillance). Wealth alone
+  never verdicts, because exact equality is stricter than practical
+  compatibility and persistent benign drift is also rejected given
+  enough pairs: suspect needs peak wealth >= 1,000 (anytime alpha
+  0.001) plus weighted JSD > 0.02 on at least 2 prompts, and
+  fingerprint collection stops early only at the strong gate (wealth
+  >= 10,000, alpha 0.0001, weighted JSD >= 0.12, at least 30 pairs
+  per prompt), which yields strongly incompatible with fewer
+  requests, never a weaker verdict. The report carries
+  observed_counts, paired_counts, the full pair_sequence and every
+  parameter, so wealth recomputes exactly with independent code.
+  Calibration and power are simulated below.
 - 📐 Calibration in the run: pooled-label permutation test per prompt and a
   stratified global test (p = (1+count)/(B+1), never 0), bootstrap 95% CI,
   A/A split-half noise floor, Holm correction across identity families.
@@ -54,8 +81,10 @@ so this is not labelled 1.0.0.
   strong only when a fresh LT lot replicates them on ≥2 prompts.
   Reference-side formal violations make LT unavailable and never
   condemn the target.
-- 📊 Logprob tracking: 6 prompts (2 seeded-random), top-20 first-token
-  logprobs, union vocabulary with minimum imputation, statistic S in nats,
+- 📊 Logprob tracking: 6 prompts (2 seeded-random), first-token
+  logprobs at a requested top-k (`--top-logprobs`, 2-20, default 20;
+  set it to the provider ceiling instead of misreading a cap as
+  degraded logprobs), union vocabulary with minimum imputation, statistic S in nats,
   stratified permutation p-value, A/A floor, formal arithmetic checks
   (positive logprob, exp-sum > 1.001, non-finite logprob, unsorted
   chat-list top-k, emitted token absent after leading-space
@@ -135,10 +164,21 @@ so this is not labelled 1.0.0.
   preflighted before any request is spent. Atypical provider payloads
   (content as list of parts, `error` as string, usage as strings or
   NaN, malformed choices) become observations, never crashes, and a
-  report is always produced. Keys come from environment variables
-  only; a named-but-missing variable, a CR/LF key, non-finite or
-  negative numbers, and `--max-cost-usd` without both prices are usage
-  errors (exit 64) before any call. The real target/reference keys are
+  report is always produced. Keys come from named environment variables
+  only, with no fallback to OPENAI_API_KEY or any generic variable:
+  a literal `--api-key` is refused (never echoed), and naming a
+  generic provider variable for a non-matching host is refused
+  unless `--allow-generic-key-env` is passed explicitly. A
+  named-but-missing variable, a CR/LF key, a non-positive `--seed`,
+  non-finite or negative numbers, and `--max-cost-usd` without both
+  prices are usage errors (exit 64) before any call. The report
+  records the protocol actually run (battery, fingerprint prompts
+  and their hash, sampling parameters, requested top-k, observed
+  top-k median and logprob wire shape per side); if the dominant
+  logprob shape differs between sides (chat vs completions), LT is
+  unavailable and identity is capped below compatible: a protocol
+  mismatch never produces a match verdict, and never creates
+  suspect evidence by itself. The real target/reference keys are
   exact-redacted from the report object and again from the serialised
   JSON and Markdown, in case a provider echoes one.
 - 💸 Dollar cap by reservation: before each request the worst case
@@ -228,28 +268,66 @@ heterogeneity, top-k size and normalization, so these rates bound
 this model, not any specific endpoint. Wilson intervals for every
 point are in the validation JSON.
 
-Mock demos (localhost, samples=60/prompt, LT n=12/prompt, 601 requests
-per full demo before any replication): honest vs honest (different
-seeds) compatible, including with a cache discount claimed (the honest
-mock really hits: hot hit ratio ≈0.90, cold and negative control 0);
-honest against a logprob-unnormalized reference compatible with LT
-unavailable (reference violations do not condemn the target);
-substitution strongly incompatible after replication;
-substitution-near and quantized-q4 suspect via LT (quantized-q8 stays
-compatible at watch level, S ≈ 0.03); truncated, injected, cache-none
-(with discount claimed, and also without one via the honest reference
-hit) and reasoning-low each suspect on exactly their own axis;
-output-cap-clamp with claimed output 8,192 suspect on capability only
-(enumeration stopped at 4,096 tokens, finish_reason=length, twice),
-while honest with the same claim reaches 8,192 (limits compatible)
-and output-natural-short ends early with finish_reason=stop and is
-not accused (limits descriptive); mixed-routing at samples=100
-suspect on identity with a mixed lower bound of
-0.210 (95% interval
-[0.156,
-0.264] for a true 25% share);
-no-reference and both-unauthorized inconclusive. Exact per-demo
-verdicts, axes, S/JSD values and request counts are in
+E-process calibration and power are simulated the same way
+(`simulate_eprocess`, seeds derived from 20261220, 200 runs per
+point): 3 prompts sharing one 4-category base distribution
+(0.40/0.25/0.20/0.15), target shifted to the stated true JSD,
+60 pairs per prompt (180 pairs), crossing means peak wealth reached
+the threshold at any pair, which is the Ville event. Real prompts
+differ per prompt and real serving can drift, so these rates bound
+this model only.
+
+| Case (180 pairs) | Wealth >= 100 | Wealth >= 1,000 | Wealth >= 10,000 | Suspect gate | Median pairs to 100 |
+|---|---|---|---|---|---|
+| A/A, true JSD 0 | 0/200 (0%) | 0/200 | 0/200 | 0/200 | - |
+| True JSD 0.02 | 25/200 (12.5%) | 5/200 (2.5%) | 1/200 (0.5%) | 5/200 | 155 |
+| True JSD 0.05 | 127/200 (63.5%) | 67/200 (33.5%) | 35/200 (17.5%) | 67/200 | 109 |
+| True JSD 0.10 | 198/200 (99%) | 192/200 (96%) | 164/200 (82%) | 192/200 | 78 |
+
+Read honestly: A/A crossing is 0/200 at every threshold in this
+model (Wilson 95% upper bound 1.9%, consistent with alpha 0.01 at
+wealth 100, not a proof of a lower rate). At true JSD 0.02, exactly
+the effect floor, wealth 100 is crossed in 12.5% of runs, which is
+why wealth 100 is surveillance only and the suspect gate sits at
+1,000 with the JSD floor on top (2.5% there, in a model whose true
+JSD equals the floor). The strong gate additionally requires
+weighted JSD >= 0.12, so the JSD 0.10 row never stops early or
+verdicts strong on the e-process alone, however large wealth grows.
+
+Mock demos (21 demos, localhost, samples=60/prompt, LT n=12/prompt,
+601 requests per full demo before any replication or early stop):
+honest vs honest (different seeds) compatible at 601 requests,
+e-process peak wealth 1.156 over 180 pairs, including with a cache
+discount claimed (the honest mock really hits: hot hit ratio
+≈0.90, cold and negative control 0); honest against a
+logprob-unnormalized reference compatible with LT unavailable
+(reference violations do not condemn the target); substitution
+strongly incompatible in 442 requests, fingerprint collection
+stopped early at 96 pairs with peak wealth 2.82e12 and global JSD
+0.861, no replication lot needed; substitution-near and
+quantized-q4 suspect via LT (quantized-q8 stays compatible at watch
+level, S ≈ 0.03); truncated, injected, cache-none (with discount
+claimed, and also without one via the honest reference hit) and
+reasoning-low each suspect on exactly their own axis;
+output-cap-clamp with claimed output 8,192 suspect on capability
+only in 604 requests (enumeration stopped at 4,096 tokens,
+finish_reason=length, twice), while honest with the same claim
+reaches 8,192 (limits compatible, 603 requests) and
+output-natural-short ends early with finish_reason=stop and is not
+accused (limits descriptive, 603 requests); mixed-routing at
+samples=100 strongly incompatible on identity in 820 requests,
+stopped early at 284 pairs with peak wealth 127,012 and global JSD
+0.122, mixed lower bound 0.202 for a true 25% share (in 0.11.0 this
+demo was suspect with bound 0.210 after the full lot; the upgrade
+is the e-process strong gate, alpha 0.0001 plus JSD >= 0.12, and
+the bound is fitted on the early-stopped labels);
+logprob-completions-shape against a chat-shape reference
+inconclusive in 601 requests (protocol mismatch caps identity
+below compatible, LT unavailable, no suspect evidence created);
+topk-cap-5 compatible in 601 requests with observed top-k median
+5 vs 20 reported and LT parity retained at 5; no-reference and
+both-unauthorized inconclusive. Exact per-demo verdicts, axes,
+S/JSD values, e-process wealth/pairs and request counts are in
 `research/v1-validation.json` of the project repository.
 
 ## 🚀 Quick start, fully offline
@@ -271,7 +349,8 @@ Mock scenarios include `honest`, `substitution`, `substitution-near`,
 `reasoning-low`, `mixed-routing` (with `--mixed-rate` 0-1), and adversarial transport cases (`unauthorized`,
 `always-500`, `intermittent-429`, `malformed-json`, `huge-response`,
 `redirect`, `model-mismatch`, `no-usage`, `empty`, `refusal`,
-`logprob-unnormalized`, `receipt-forged`). Mocks take `--seed` and
+`logprob-unnormalized`, `receipt-forged`,
+`logprob-completions-shape`, `topk-cap-5`). Mocks take `--seed` and
 `--jitter`, the CLI binds loopback only, and mocks never leak the scenario in headers
 unless `--debug-headers` is passed.
 
@@ -294,7 +373,10 @@ A default audit (samples=100, LT n=16, claimed context and output,
 reference given) is **891 requests**: 600 fingerprint + 192 LT + 32
 tokenizer + 9 context + 8 cache + 40 reasoning + 10 other probes
 (including the output enumeration generation). Fingerprint
-replication, when triggered, adds 360 (1,251 total); a formal-logprob
+replication, when triggered, adds 360 (1,251 total), while the
+e-process strong gate can stop fingerprint collection early
+(planned requests are a maximum; `--no-early-stop` disables it);
+a formal-logprob
 replication lot adds a further 192 and an output-clamp replication
 1 more, all reported as reserves by `--dry-run`. Not all requests
 are short: context probes reach 90% of the claimed context and cache
@@ -307,7 +389,7 @@ bounding nothing.
 ## 🧪 Tests and validation
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v   # 106 tests, ~100 s
+PYTHONPATH=src python3 -m unittest discover -s tests -v   # 123 tests, ~110 s
 PYTHONPATH=src python3 examples/validation.py --out validation.json
 ```
 
@@ -318,7 +400,11 @@ retention, intention, or identity at 100%. Exact proof needs provider
 cooperation: verified signed receipts, TEE attestation, or exact referee
 replay with the claimed open weights - none implemented here, and no
 public provider deployed a receipt protocol at the time of writing.
-Known blind spots: fine quantization below JSD ≈ 0.02 without logprobs,
+Known blind spots: the e-process tests exact equality, not a
+benign-drift tolerance, so its verdicts are gated by observed JSD
+and a large persistent drift below JSD 0.12 can suspect but never
+stop early or verdict strong on wealth alone; fine quantization
+below JSD ≈ 0.02 without logprobs,
 and renormalized logprob shifts with true S below the 0.05 suspect
 gate (watch at best, at any n, in the simulation model); mixed
 routing whose alternate is close to the reference (the lower bound
@@ -342,5 +428,17 @@ logprob tracking (Chauvin et al., arXiv:2512.03816), tokenizer and
 infrastructure probes, verifiable-inference receipts, and the seeded-task
 generator identity plus descriptive reasoning-token medians observed by
 executing HoneyMeta/ccfingerprint (MIT, commit a8913cf) in isolation.
-No upstream code is vendored or copied; some upstream projects had no
-licence, so only published method descriptions were used for those.
+The sequential e-process, recalculable counts and early stopping
+follow the design observed by executing Mohamed7415/fpverify (MIT,
+commit bcd60d9); the key-handling and protocol-mismatch guards
+answer defects observed by executing ToseaAI/llm-fingerprint-detector
+(MIT, commit 94dc446); positive-seed validation, top-k ceiling
+preflight, the template invariant test and tolerance-checked
+equivalence are ideas from timothee-chauvin/track-llm-apis (commit
+f2d1115, no licence, ideas only). No upstream code is vendored or
+copied; every integrated piece is an independent reimplementation.
+Rejected after execution, deliberately: fpverify's unauthenticated
+webui, silent generic-key fallback and implicit proxy trust (this
+client uses direct http.client and ignores proxy environment),
+Tosea's fixed JSD thresholds and bundled references as verdict
+evidence, and track-llm-apis's torch/CUDA test path.

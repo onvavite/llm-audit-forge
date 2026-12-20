@@ -677,7 +677,7 @@ class P07ContextTest(MockCase):
 
 class P08ReadmeDryRunTest(unittest.TestCase):
     def test_version_honest(self):
-        self.assertEqual(__version__, "0.11.0")
+        self.assertEqual(__version__, "0.12.0")
 
     def test_dry_run_counts_replication_reserve(self):
         stdout = io.StringIO()
