@@ -1,74 +1,336 @@
-"""Command line interface."""
+"""Command line interface.
+
+Exit codes: 0 compatible, 2 suspect, 3 strongly incompatible,
+4 inconclusive, 64 usage error.
+"""
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import math
 import os
 import sys
+import tempfile
 
-from .audit import Client, audit, render_markdown
+from .audit import (Client, audit, redact, render_markdown,
+                    validate_base_url)
 from .mock import SCENARIOS, serve
+
+EXIT_CODES = {"compatible": 0, "suspect": 2, "strongly incompatible": 3,
+              "inconclusive": 4}
+USAGE = 64
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        print(f"{self.prog}: error: {message}", file=sys.stderr)
+        raise SystemExit(USAGE)
+
+
+def _write_atomic(path, text, force):
+    if os.path.islink(path):
+        raise ValueError(f"refusing to follow symlink for output: {path}")
+    if os.path.exists(path) and not force:
+        raise ValueError(f"output exists (pass --force to overwrite): {path}")
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".laf-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+        os.chmod(path, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _validate_output_path(path, force):
+    """Preflight one output path BEFORE any audit call is spent."""
+    if os.path.islink(path):
+        raise ValueError(f"refusing to follow symlink for output: {path}")
+    if os.path.isdir(path):
+        raise ValueError(f"output path is a directory: {path}")
+    if os.path.exists(path) and not force:
+        raise ValueError(f"output exists (pass --force to overwrite): {path}")
+    directory = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(directory):
+        raise ValueError(f"output directory does not exist: {directory}")
+    if not os.access(directory, os.W_OK):
+        raise ValueError(f"output directory is not writable: {directory}")
+
+
+def _preflight_outputs(out, markdown, force):
+    if out and markdown and os.path.abspath(out) == os.path.abspath(markdown):
+        raise ValueError("--out and --markdown must be distinct paths")
+    if out and markdown and os.path.exists(out) and os.path.exists(markdown) \
+            and os.path.samefile(out, markdown):
+        raise ValueError("--out and --markdown must be distinct paths")
+    if out:
+        _validate_output_path(out, force)
+    if markdown:
+        _validate_output_path(markdown, force)
+
+
+def _key(env_name):
+    if not env_name:
+        return None
+    value = os.environ.get(env_name)
+    if not value:
+        raise ValueError(f"environment variable {env_name} is missing or empty; "
+                         "refusing to audit without the named key")
+    return value
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="llm-audit-forge",
-                                     description="Bounded-evidence LLM endpoint audits")
+    parser = _Parser(prog="llm-audit-forge",
+                     description="Bounded-evidence LLM endpoint audits")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    m = sub.add_parser("mock", help="run a local mock endpoint")
+    m = sub.add_parser("mock", help="run a local mock endpoint (loopback only)")
     m.add_argument("--scenario", choices=SCENARIOS, default="honest")
     m.add_argument("--host", default="127.0.0.1")
     m.add_argument("--port", type=int, default=8765)
+    m.add_argument("--seed", type=int, default=None)
+    m.add_argument("--jitter", type=float, default=None)
+    m.add_argument("--debug-headers", action="store_true",
+                   help="leak scenario in a header (never for detection tests)")
 
     a = sub.add_parser("audit", help="audit an OpenAI-compatible endpoint")
     a.add_argument("--base-url", required=True)
     a.add_argument("--model", required=True)
     a.add_argument("--api-key-env", default=None,
-                   help="environment variable holding the API key (never pass keys inline)")
+                   help="environment variable holding the API key (never inline)")
     a.add_argument("--reference-base-url", default=None)
     a.add_argument("--reference-model", default=None)
     a.add_argument("--reference-api-key-env", default=None)
-    a.add_argument("--samples", type=int, default=40)
-    a.add_argument("--price-input", type=float, default=0.0, help="USD per 1M input tokens")
+    a.add_argument("--samples", type=int, default=100,
+                   help="fingerprint samples per prompt per side (10-2000; "
+                        "identity needs >=30 valid)")
+    a.add_argument("--lt-samples", type=int, default=16)
+    a.add_argument("--seed", type=int, default=20261220)
+    a.add_argument("--price-input", type=float, default=0.0,
+                   help="USD per 1M input tokens; 0 = unknown")
     a.add_argument("--price-cached", type=float, default=0.0)
     a.add_argument("--price-output", type=float, default=0.0)
+    a.add_argument("--max-requests", type=int, default=2000)
+    a.add_argument("--max-cost-usd", type=float, default=None)
+    a.add_argument("--claimed-context", type=int, default=None,
+                   help="claimed context in tokens; capability judged vs this")
+    a.add_argument("--claimed-output", type=int, default=None)
+    a.add_argument("--expect-tools", action="store_true")
+    a.add_argument("--expect-json", action="store_true")
+    a.add_argument("--cache-discount-claimed", action="store_true")
+    a.add_argument("--allow-http", action="store_true",
+                   help="accept cleartext http to non-loopback (key in clear)")
+    a.add_argument("--timeout", type=float, default=30.0)
+    a.add_argument("--dry-run", action="store_true",
+                   help="print plan and worst-case cost, make no calls")
+    a.add_argument("--force", action="store_true",
+                   help="overwrite existing report files")
     a.add_argument("--out", default=None, help="write JSON report here")
     a.add_argument("--markdown", default=None, help="write Markdown report here")
 
     args = parser.parse_args(argv)
+
     if args.command == "mock":
-        server = serve(args.scenario, args.host, args.port)
-        print(f"mock scenario={args.scenario} listening on http://{args.host}:{args.port}/v1",
-              flush=True)
+        host = args.host
+        loopback = host == "localhost"
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            print("mock refuses non-loopback bind", file=sys.stderr)
+            return USAGE
+        if not 0 <= args.port <= 65535:
+            print("usage error: --port out of range", file=sys.stderr)
+            return USAGE
+        if args.jitter is not None and (not math.isfinite(args.jitter)
+                                        or args.jitter < 0):
+            print("usage error: --jitter must be finite and non-negative",
+                  file=sys.stderr)
+            return USAGE
+        server = serve(args.scenario, host, args.port, seed=args.seed,
+                       jitter=args.jitter, debug=args.debug_headers)
+        print(f"mock scenario={args.scenario} seed={args.seed} listening on "
+              f"http://{host}:{args.port}/v1", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
             return 0
         return 0
 
-    def key(env_name):
-        return os.environ.get(env_name) if env_name else None
+    try:
+        if not 10 <= args.samples <= 2000:
+            raise ValueError("--samples must be between 10 and 2000")
+        if not 0 <= args.lt_samples <= 200:
+            raise ValueError("--lt-samples must be between 0 and 200")
+        if args.max_requests <= 0:
+            raise ValueError("--max-requests must be positive")
+        for name in ("price_input", "price_cached", "price_output"):
+            v = getattr(args, name)
+            if not math.isfinite(v) or v < 0:
+                raise ValueError(
+                    f"--{name.replace('_', '-')} must be finite and "
+                    "non-negative")
+        if args.max_cost_usd is not None:
+            if not math.isfinite(args.max_cost_usd) or args.max_cost_usd < 0:
+                raise ValueError("--max-cost-usd must be finite and "
+                                 "non-negative")
+            if args.price_input <= 0 or args.price_output <= 0:
+                raise ValueError("--max-cost-usd requires strictly "
+                                 "positive --price-input and "
+                                 "--price-output; without both prices the "
+                                 "cap would bound nothing")
+        for name in ("claimed_context", "claimed_output"):
+            v = getattr(args, name)
+            if v is not None and v <= 0:
+                raise ValueError(f"--{name.replace('_', '-')} must be positive")
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ValueError("--timeout must be finite and positive")
+        validate_base_url(args.base_url, allow_http=args.allow_http)
+        if args.reference_base_url:
+            validate_base_url(args.reference_base_url, allow_http=args.allow_http)
+        target_key = _key(args.api_key_env)
+        reference_key = _key(args.reference_api_key_env)
+        for _k in (target_key, reference_key):
+            if _k and ("\r" in _k or "\n" in _k):
+                raise ValueError("api key contains CR/LF; refusing to use it")
+        # Output preflight before spending a single (possibly billed)
+        # request: an existing --out without --force must not be
+        # discovered after the audit has run.
+        _preflight_outputs(args.out, args.markdown, args.force)
+    except ValueError as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return USAGE
 
-    target = Client(args.base_url, args.model, key(args.api_key_env))
-    reference = None
-    if args.reference_base_url:
-        reference = Client(args.reference_base_url,
-                           args.reference_model or args.model,
-                           key(args.reference_api_key_env))
-    report = audit(target, reference, samples=args.samples,
-                   prices={"input": args.price_input, "cached": args.price_cached,
-                           "output": args.price_output})
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as fh:
-            json.dump(report, fh, indent=2, ensure_ascii=False)
-    if args.markdown:
-        with open(args.markdown, "w", encoding="utf-8") as fh:
-            fh.write(render_markdown(report))
-    print(json.dumps({"verdict": report["verdict"], "score": report["score"],
-                      "evidence_level": report["evidence_level"],
-                      "flags": report["flags"]}, indent=2, ensure_ascii=False))
-    return 0 if report["verdict"] == "compatible" else 2
+    sides = 2 if args.reference_base_url else 1
+    # Exact base plan (both sides when a reference is given):
+    # fingerprint 3 prompts, tokenizer 16 texts/side, LT 6 prompts,
+    # context 3 depths x sizes, limits, tools/JSON, cache, reasoning,
+    # receipt. Replication reserves are reported separately, never
+    # silently omitted from the plan.
+    ctx_sizes = (sorted({max(100, args.claimed_context // 4),
+                         max(200, args.claimed_context // 2),
+                         int(args.claimed_context * 0.9)})
+                 if args.claimed_context else [2000, 8000])
+    planned = (3 * args.samples * sides
+               + 16 * sides
+               + (6 * args.lt_samples * 2 if sides == 2 else 0)
+               + 3 * len(ctx_sizes)
+               + 1 + (1 if args.claimed_output else 0)
+               + 6
+               + 4 * sides
+               + (40 if sides == 2 else 0)
+               + 1)
+    replication_reserve = (3 * min(args.samples, 60) * 2
+                           if sides == 2 else 0)
+    lt_formal_reserve = (6 * args.lt_samples * 2 if sides == 2 else 0)
+    if args.dry_run:
+        worst = None
+        if args.price_input > 0 and args.price_output > 0:
+            # Reserved worst case, same model as the budget: short
+            # probes ~256 prompt chars + 1024 template margin each,
+            # context prompts ~7 chars per filler word, cache prefix
+            # ~18k chars per step. Includes replication reserves.
+            total_reqs = planned + replication_reserve + lt_formal_reserve
+            ctx_chars = 3 * sum(ctx_sizes) * 7
+            cache_chars = 4 * sides * 18_000
+            input_tokens = (total_reqs * (256 + 1024)
+                            + ctx_chars + cache_chars)
+            worst = (input_tokens * args.price_input
+                     + total_reqs * 16 * args.price_output) / 1_000_000
+            if args.claimed_output:
+                worst += args.claimed_output * args.price_output / 1_000_000
+        print(json.dumps({
+            "dry_run": True,
+            "planned_requests": planned,
+            "replication_reserve_requests": replication_reserve,
+            "lt_formal_replication_reserve_requests": lt_formal_reserve,
+            "planned_requests_max_with_replication":
+                planned + replication_reserve + lt_formal_reserve,
+            "context_sizes_words": ctx_sizes,
+            "max_requests": args.max_requests,
+            "max_cost_usd": args.max_cost_usd,
+            "worst_case_reserved_cost_usd_approx": worst,
+            "cost_note": ("prices unknown (need input and output): cost "
+                          "cannot be estimated"
+                          if worst is None else
+                          "reserved worst case from declared prices, "
+                          "replication reserves and limit probe included; "
+                          "actual billed cost is normally far lower"),
+            "identity_possible": bool(args.reference_base_url),
+            "warning": (None if args.reference_base_url else
+                        "no reference: identity will be descriptive only, "
+                        "exit code 4")}, indent=2))
+        return 0
 
+    try:
+        target = Client(args.base_url, args.model, target_key,
+                        timeout=args.timeout, allow_http=args.allow_http)
+        reference = None
+        if args.reference_base_url:
+            reference = Client(args.reference_base_url,
+                               args.reference_model or args.model,
+                               reference_key, timeout=args.timeout,
+                               allow_http=args.allow_http)
+            if target.base_url == reference.base_url \
+                    and target.model == reference.model:
+                print("warning: target and reference identical; "
+                      "compatibility would be trivial", file=sys.stderr)
+    except ValueError as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return USAGE
+    try:
+        report = audit(target, reference, samples=args.samples,
+                       seed=args.seed,
+                       prices={"input": args.price_input,
+                               "cached": args.price_cached,
+                               "output": args.price_output},
+                       claimed_context=args.claimed_context,
+                       claimed_output=args.claimed_output,
+                       expect_tools=args.expect_tools,
+                       expect_json=args.expect_json,
+                       cache_discount_claimed=args.cache_discount_claimed,
+                       lt_samples=args.lt_samples,
+                       max_requests=args.max_requests,
+                       max_cost_usd=args.max_cost_usd)
+    finally:
+        target.close()
+        if reference is not None:
+            reference.close()
+    # Final redaction pass on the serialised reports: exact replacement
+    # of the real keys, in case a provider echoed one anywhere.
+    secrets = [target_key, reference_key]
+    try:
+        if args.out:
+            _write_atomic(args.out, redact(
+                json.dumps(report, indent=2, ensure_ascii=False,
+                           allow_nan=False),
+                secrets=secrets, limit=None), args.force)
+        if args.markdown:
+            _write_atomic(args.markdown, redact(
+                render_markdown(report), secrets=secrets, limit=None),
+                args.force)
+    except (ValueError, OSError) as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return USAGE
+    print(redact(json.dumps({"verdict": report["verdict"],
+                             "axes": {k: v["verdict"]
+                                      for k, v in report["axes"].items()},
+                             "evidence_level": report["evidence_level"],
+                             "flags": report["flags"],
+                             "budget": report["budget"]},
+                            indent=2, ensure_ascii=False),
+                 secrets=secrets, limit=None))
+    return EXIT_CODES[report["verdict"]]
 
 if __name__ == "__main__":
     sys.exit(main())

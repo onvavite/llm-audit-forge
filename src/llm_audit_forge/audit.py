@@ -1,67 +1,626 @@
-"""Audit engine: multi-probe, bounded-evidence verdicts.
+"""Audit engine: multi-probe, bounded-evidence, per-axis verdicts.
 
-Every probe returns measured facts. The verdict never claims proof of internal
-weights; it reports compatibility, suspicion or strong incompatibility with a
-reference, plus the evidence level reached.
+Design rules (see research/integration-plan.md):
+- Every observation carries a validity status; only ``ok`` observations
+  enter distributions. Coverage gates apply to BOTH sides.
+- No reference, or a failing reference, means identity is inconclusive /
+  descriptive only -- never compatible.
+- Verdicts are per axis (identity, capability, billing_cache, provenance,
+  reliability). There is no score-as-verdict; an uncalibrated triage index
+  is reported only as a secondary field and is null when inconclusive.
+- Transport is bounded: URL validation, no redirect following (so the
+  Authorization header can never be forwarded to another origin), 2 MiB
+  read cap, header whitelist, bounded retries, request/cost budget.
 """
 from __future__ import annotations
 
-import concurrent.futures
+import threading
+import hashlib
+import http.client
+import ipaddress
 import json
 import math
+import random
+import re
+import socket
+import ssl
 import statistics
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections import Counter
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 
+from . import __version__
+from .logprobs import logprob_tracking, parse_top_logprobs
+from .stats import (aa_floor, bootstrap_jsd_ci, holm_adjust, jsd_counts,
+                    normalize_answer, permutation_jsd,
+                    stratified_permutation_jsd)
+
+BATTERY_VERSION = "fingerprint-v2+lt-v1"
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+HEADER_WHITELIST = {"server", "x-request-id", "retry-after",
+                    "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
+                    "x-ratelimit-limit-tokens", "x-ratelimit-remaining-tokens",
+                    "ratelimit-limit", "ratelimit-remaining", "location"}
 FINGERPRINT_PROMPTS = {
     "number": "Pick a random number. Answer with a single number, one word only.",
     "color": "Pick a random color. Answer with a single color, one word only.",
     "letter": "Pick a random letter. Answer with a single letter, one word only.",
 }
-TOKENIZER_TEXTS = {
-    "english": "The quick brown fox jumps over the lazy dog.",
-    "code": "def f(x):\n    return x * 2 + 1  # comment",
-    "unicode": "héllo wörld — ünïcode ✓ test",
-    "cjk": "你好世界这是一个测试",
-}
+_SECRET_RE = re.compile(
+    r"(sk-[A-Za-z0-9_\-]{8,}|Bearer\s+[A-Za-z0-9_\-\.]{8,}|"
+    r"(?:api[_-]?key|token|secret)\s*[:=]\s*\S+)", re.IGNORECASE)
+
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v)
+
+
+def redact(text, secrets=(), limit=500):
+    """Generic secret patterns plus exact replacement of the real keys.
+
+    ``limit`` truncates provider error strings; the final report pass
+    passes ``limit=None`` so a whole serialised report can be redacted.
+    """
+    if not isinstance(text, str):
+        return text
+    out = text
+    for secret in secrets or ():
+        if isinstance(secret, str) and secret:
+            out = out.replace(secret, "[redacted]")
+    out = _SECRET_RE.sub("[redacted]", out)
+    return out[:limit] if limit is not None else out
+
+
+def redact_secrets_in_obj(obj, secrets):
+    """Recursively exact-redact real keys in every string of a report."""
+    secrets = [x for x in (secrets or ()) if isinstance(x, str) and x]
+    if not secrets:
+        return obj
+    if isinstance(obj, str):
+        out = obj
+        for secret in secrets:
+            out = out.replace(secret, "[redacted]")
+        return out
+    if isinstance(obj, dict):
+        return {redact_secrets_in_obj(k, secrets):
+                redact_secrets_in_obj(v, secrets) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_secrets_in_obj(v, secrets) for v in obj]
+    if isinstance(obj, tuple):
+        return [redact_secrets_in_obj(v, secrets) for v in obj]
+    return obj
+
+
+def sanitize_json_obj(obj):
+    """Replace non-finite floats (provider NaN/Infinity) with strings so
+    the report is strict JSON, never Python's NaN token."""
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return "NaN" if math.isnan(obj) else (
+            "Infinity" if obj > 0 else "-Infinity")
+    if isinstance(obj, dict):
+        return {k: sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+def extract_content_text(message):
+    """Text of a chat message, or None when content is malformed.
+
+    Accepts a plain string and the list-of-parts shape
+    ([{"type": "text", "text": ...}, ...]) real providers return.
+    """
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                for key in ("text", "content"):
+                    if isinstance(part.get(key), str):
+                        parts.append(part[key])
+                        break
+        if parts or not content:
+            return "".join(parts)
+        return None
+    return None
+
+
+def error_message_of(body):
+    """Tolerant provider error extraction: dict, string, or top-level."""
+    if not isinstance(body, dict):
+        return None
+    err = body.get("error")
+    if isinstance(err, str):
+        return err
+    if isinstance(err, dict) and isinstance(err.get("message"), str):
+        return err["message"]
+    if isinstance(body.get("message"), str):
+        return body["message"]
+    return None
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+# Fixed per-request template/system-prompt margin in the worst-case
+# reservation, on top of 1 token per prompt character. A provider that
+# injects more than this can still exceed the cap on that one request;
+# the excess is then recorded and every later request is refused.
+TEMPLATE_MARGIN_TOKENS = 1024
+
+
+@dataclass
+class Budget:
+    """Request cap plus dollar cap enforced by worst-case reservation.
+
+    ``check`` reserves the worst case (1 token per prompt character +
+    template margin, plus ``max_tokens`` output) BEFORE the request is
+    sent and refuses when the reservation would cross the cap.
+    ``record_usage`` reconciles one attempt: valid reported usage
+    replaces its reservation with the actual cost; absent, negative,
+    non-finite or malformed usage keeps the reservation and marks
+    ``cost_known=False``. Absent usage therefore cannot bypass the cap,
+    and negative usage cannot mint credit.
+    """
+    max_requests: int = 2000
+    max_cost_usd: float | None = None
+    price_input: float = 0.0     # USD per 1M tokens; 0 means unknown
+    price_cached: float = 0.0
+    price_output: float = 0.0
+    requests_used: int = 0
+    cost_used_usd: float = 0.0        # sum of valid reported usage costs
+    cost_reserved_usd: float = 0.0    # committed worst-case total
+    cost_known: bool = True
+    stopped_reason: str | None = None
+    _pending: list = field(default_factory=list, repr=False)
+
+    def __post_init__(self):
+        if not isinstance(self.max_requests, int) \
+                or isinstance(self.max_requests, bool) \
+                or self.max_requests <= 0:
+            raise ValueError("max_requests must be a positive integer")
+        for name in ("price_input", "price_cached", "price_output"):
+            v = getattr(self, name)
+            if not _is_number(v) or v < 0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.max_cost_usd is not None and (
+                not _is_number(self.max_cost_usd) or self.max_cost_usd < 0):
+            raise ValueError("max_cost_usd must be finite and non-negative")
+
+    @property
+    def prices_known(self):
+        return self.price_input > 0 and self.price_output > 0
+
+    def worst_case_cost(self, prompt_chars: int, max_tokens: int):
+        if not self.prices_known:
+            return None
+        est_in = max(1, int(prompt_chars)) + TEMPLATE_MARGIN_TOKENS
+        return (est_in * self.price_input
+                + max(0, int(max_tokens)) * self.price_output) / 1_000_000
+
+    def check(self, prompt_chars=0, max_tokens=0):
+        if self.requests_used >= self.max_requests:
+            self.stopped_reason = "request cap reached"
+            raise BudgetExceeded(self.stopped_reason)
+        if self.max_cost_usd is not None:
+            if not self.prices_known:
+                self.stopped_reason = ("cost cap set but input/output "
+                                       "prices unknown; refusing to send "
+                                       "unbounded requests")
+                raise BudgetExceeded(self.stopped_reason)
+            if not _is_number(max_tokens) or max_tokens <= 0:
+                self.stopped_reason = ("cost cap set but max_tokens not "
+                                       "bounded; refusing to send")
+                raise BudgetExceeded(self.stopped_reason)
+            worst = self.worst_case_cost(prompt_chars, max_tokens)
+            if self.cost_reserved_usd + worst > self.max_cost_usd:
+                self.stopped_reason = "cost cap would be exceeded by worst case"
+                raise BudgetExceeded(self.stopped_reason)
+            self.cost_reserved_usd += worst
+            self._pending.append(worst)
+        elif self.prices_known and _is_number(max_tokens) and max_tokens > 0:
+            worst = self.worst_case_cost(prompt_chars, max_tokens)
+            self.cost_reserved_usd += worst
+            self._pending.append(worst)
+        else:
+            self._pending.append(None)
+
+    def record_attempt(self):
+        self.requests_used += 1
+
+    def record_usage(self, usage):
+        pending = self._pending.pop(0) if self._pending else None
+        if not self.prices_known:
+            self.cost_known = False
+            return
+        actual = self._usage_cost(usage)
+        if actual is None:
+            # Absent/invalid usage: keep the worst-case reservation.
+            self.cost_known = False
+            return
+        self.cost_used_usd += actual
+        if pending is not None:
+            self.cost_reserved_usd = max(
+                self.cost_used_usd,
+                self.cost_reserved_usd - pending + actual)
+        else:
+            self.cost_reserved_usd = max(self.cost_reserved_usd,
+                                         self.cost_used_usd)
+        if self.max_cost_usd is not None \
+                and self.cost_reserved_usd > self.max_cost_usd:
+            self.stopped_reason = ("reported usage exceeded the reserved "
+                                   "worst case; cap crossed by provider "
+                                   "accounting, later requests refused")
+
+    def _usage_cost(self, usage):
+        if not isinstance(usage, dict):
+            return None
+        prompt = usage.get("prompt_tokens")
+        completion = usage.get("completion_tokens")
+        if not _is_number(prompt) or not _is_number(completion) \
+                or prompt < 0 or completion < 0:
+            return None
+        cached_raw = _cached_tokens_raw(usage)
+        if cached_raw is None:
+            cached = 0
+        elif not _is_number(cached_raw) or cached_raw < 0 \
+                or cached_raw > prompt:
+            return None
+        else:
+            cached = cached_raw
+        return ((prompt - cached) * self.price_input
+                + cached * (self.price_cached or self.price_input)
+                + completion * self.price_output) / 1_000_000
+
+    def summary(self):
+        return {"max_requests": self.max_requests,
+                "requests_used": self.requests_used,
+                "max_cost_usd": self.max_cost_usd,
+                "cost_used_usd": round(self.cost_used_usd, 6)
+                if self.prices_known else None,
+                "cost_reserved_usd": round(self.cost_reserved_usd, 6)
+                if self.prices_known else None,
+                "cost_known": self.cost_known and self.prices_known,
+                "cost_note": ("dollar cap enforced by worst-case "
+                              "reservation before each request (1 token "
+                              "per prompt character + "
+                              f"{TEMPLATE_MARGIN_TOKENS} template margin + "
+                              "max_tokens output); valid reported usage "
+                              "reconciles its reservation down to actual, "
+                              "absent/invalid usage keeps the reservation. "
+                              "A provider injecting more than the margin "
+                              "or reporting usage beyond max_tokens can "
+                              "cross the cap on that request; later "
+                              "requests are then refused."
+                              if self.prices_known else
+                              "prices not declared (need input and output): "
+                              "cost unknown, not zero; a dollar cap "
+                              "without both prices is refused"),
+                "stopped_reason": self.stopped_reason}
+
+
+def _cached_tokens_raw(usage):
+    if not isinstance(usage, dict):
+        return None
+    for key in ("prompt_cache_hit_tokens", "cache_read_input_tokens",
+                "cached_tokens"):
+        if key in usage:
+            return usage[key]
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and "cached_tokens" in details:
+        return details["cached_tokens"]
+    return None
+
+
+def cached_tokens_of(usage) -> int:
+    raw = _cached_tokens_raw(usage)
+    if _is_number(raw) and raw >= 0:
+        return int(raw)
+    return 0
+
+
+def _is_loopback(host: str) -> bool:
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_base_url(base_url: str, allow_http: bool = False) -> str:
+    """Validate and return a cleaned base URL. Raises ValueError.
+
+    Error messages never echo the URL (it may carry a secret). The port
+    is validated here so an out-of-range port is a usage error, not a
+    traceback at Client construction; --dry-run goes through this too.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base URL must be a non-empty string")
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.scheme not in ("http", "https"):
+        raise ValueError("base URL scheme must be http(s)")
+    if parts.username or parts.password:
+        raise ValueError("base URL must not contain userinfo (secret in report risk)")
+    if parts.query or parts.fragment:
+        raise ValueError("base URL must not contain query string or fragment")
+    if not parts.hostname:
+        raise ValueError("base URL must contain a host")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError("base URL port is invalid or out of range") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("base URL port is invalid or out of range")
+    if parts.scheme == "http" and not _is_loopback(parts.hostname) and not allow_http:
+        raise ValueError("http:// to a non-loopback host would send the API key "
+                         "in clear; use https or pass --allow-http explicitly")
+    return base_url.rstrip("/")
+
+
+def _clean_location(val: str) -> str:
+    """Location reduced to scheme/host/port/path: no userinfo, no query."""
+    try:
+        p = urllib.parse.urlsplit(val)
+        host = p.hostname
+        if not host:
+            return p.path or "[redacted-location]"
+        try:
+            port = p.port
+        except ValueError:
+            port = None
+        netloc = f"[{host}]" if ":" in host else host
+        if port:
+            netloc = f"{netloc}:{port}"
+        return urllib.parse.urlunsplit((p.scheme, netloc, p.path, "", ""))
+    except ValueError:
+        return "[redacted-location]"
+
+
+def _whitelist_headers(headers, secrets=()) -> list:
+    out = []
+    if headers is None:
+        return out
+    items = headers.items() if hasattr(headers, "items") else headers
+    for item in items:
+        try:
+            name, value = item
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(name, str):
+            continue
+        lname = name.lower()
+        if lname in HEADER_WHITELIST:
+            val = str(value)
+            if lname == "location":
+                val = _clean_location(val)
+            out.append([lname, redact(val, secrets=secrets)[:128]])
+    return out
 
 
 class Client:
     def __init__(self, base_url: str, model: str, api_key: str | None = None,
-                 timeout: float = 30.0):
-        self.base_url = base_url.rstrip("/")
+                 timeout: float = 30.0, allow_http: bool = False,
+                 budget: Budget | None = None, max_retries: int = 2):
+        self.base_url = validate_base_url(base_url, allow_http=allow_http)
+        self.base_url_redacted = self.base_url
+        if not isinstance(model, str) or not model:
+            raise ValueError("model must be a non-empty string")
         self.model = model
+        if api_key is not None:
+            if not isinstance(api_key, str) or not api_key:
+                raise ValueError("api key must be a non-empty string")
+            if "\r" in api_key or "\n" in api_key:
+                # Never echo the key in the error.
+                raise ValueError("api key contains CR/LF; refusing to use it")
         self.api_key = api_key
+        if not _is_number(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
         self.timeout = timeout
+        self.budget = budget
+        self.max_retries = max_retries
+        self._conn = None
+        self._lock = threading.Lock()
+        parts = urllib.parse.urlsplit(self.base_url)
+        self._scheme = parts.scheme
+        self._host = parts.hostname
+        self._port = parts.port
+        self._path_prefix = parts.path.rstrip("/")
 
     def chat(self, messages, **kw):
+        with self._lock:
+            return self._chat_locked(messages, **kw)
+
+    def close(self):
+        with self._lock:
+            self._drop_connection()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def _chat_locked(self, messages, **kw):
         payload = {"model": self.model, "messages": messages, **kw}
-        req = urllib.request.Request(
-            f"{self.base_url}/chat/completions",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json",
-                     **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})},
-            method="POST")
+        # Whole payload characters (tools schema included) feed the
+        # worst-case reservation at 1 token per character.
+        try:
+            prompt_chars = len(json.dumps(payload, ensure_ascii=False))
+        except (TypeError, ValueError):
+            prompt_chars = sum(len(str(m.get("content", "")))
+                               for m in messages if isinstance(m, dict))
+        max_tokens = kw.get("max_tokens") or 0
+        attempts = 0
+        last_obs = None
+        while True:
+            attempts += 1
+            if self.budget is not None:
+                try:
+                    self.budget.check(prompt_chars, max_tokens)
+                except BudgetExceeded as exc:
+                    if last_obs is not None:
+                        return last_obs
+                    return self._obs("budget_exceeded", 0, {}, [], 0.0,
+                                     attempts - 1, str(exc))
+                self.budget.record_attempt()
+            obs = self._attempt(payload)
+            obs["attempts"] = attempts
+            retryable = obs["status"] == 429 or 500 <= obs["status"] < 600
+            # Never retry a read timeout: the request may have been billed.
+            if retryable and attempts <= self.max_retries:
+                if self.budget is not None:
+                    # Reconcile this attempt's reservation before retrying;
+                    # an error attempt without usage keeps its reservation.
+                    self.budget.record_usage(
+                        obs["body"].get("usage")
+                        if isinstance(obs["body"], dict) else None)
+                last_obs = obs
+                delay = min(30.0, self._retry_after(obs)
+                            if obs["status"] == 429 else 0.05 * attempts)
+                delay += random.uniform(0, 0.05)
+                time.sleep(min(delay, 2.0) if delay else 0.01)
+                continue
+            if self.budget is not None:
+                self.budget.record_usage(
+                    obs["body"].get("usage")
+                    if isinstance(obs["body"], dict) else None)
+            return obs
+
+    @staticmethod
+    def _retry_after(obs):
+        for name, value in obs["headers"]:
+            if name == "retry-after":
+                try:
+                    v = float(value)
+                    return v if math.isfinite(v) and v >= 0 else 1.0
+                except (TypeError, ValueError):
+                    return 1.0
+        return 1.0
+
+    def _obs(self, validity, status, body, headers, latency, attempts=1, error=None):
+        return {"validity": validity, "status": status, "body": body,
+                "headers": headers, "latency_s": latency,
+                "attempts": attempts,
+                "error": redact(error, secrets=[self.api_key])
+                if error else None}
+
+    def _connection(self):
+        if self._conn is None:
+            if self._scheme == "https":
+                self._conn = http.client.HTTPSConnection(
+                    self._host, self._port, timeout=self.timeout,
+                    context=ssl.create_default_context())
+            else:
+                self._conn = http.client.HTTPConnection(
+                    self._host, self._port, timeout=self.timeout)
+            try:
+                self._conn.connect()
+                self._conn.sock.setsockopt(socket.IPPROTO_TCP,
+                                           socket.TCP_NODELAY, 1)
+            except OSError:
+                self._drop_connection()
+                raise
+        return self._conn
+
+    def _drop_connection(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
+    def _attempt(self, payload):
+        # Direct http.client: redirects are never followed, so the
+        # Authorization header can never be forwarded to another origin.
+        # The connection is reused (keep-alive) and dropped on any error.
+        body_bytes = json.dumps(payload).encode()
+        headers_req = {"Content-Type": "application/json",
+                       "Content-Length": str(len(body_bytes))}
+        if self.api_key:
+            headers_req["Authorization"] = f"Bearer {self.api_key}"
         started = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = json.loads(resp.read())
-                return {"status": resp.status, "body": body,
-                        "headers": dict(resp.headers),
-                        "latency_s": time.perf_counter() - started}
-        except urllib.error.HTTPError as e:
-            raw = e.read()
+            conn = self._connection()
+            conn.request("POST", f"{self._path_prefix}/chat/completions",
+                         body=body_bytes, headers=headers_req)
+            resp = conn.getresponse()
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            latency = time.perf_counter() - started
+            headers = _whitelist_headers(resp.getheaders(),
+                                         secrets=[self.api_key])
+            status = resp.status
+            if len(raw) > MAX_RESPONSE_BYTES:
+                self._drop_connection()
+                return self._obs("malformed", status, {}, headers, latency,
+                                 error="response exceeds 2 MiB cap")
+            if resp.will_close:
+                self._drop_connection()
+            if status >= 300:
+                try:
+                    body = json.loads(raw.decode("utf-8", errors="replace"))
+                except json.JSONDecodeError:
+                    body = {"error": {"message": redact(
+                        raw.decode(errors="replace"))}}
+                return self._obs("http_error", status, body, headers, latency,
+                                 error=error_message_of(body))
             try:
-                body = json.loads(raw)
-            except json.JSONDecodeError:
-                body = {"error": {"message": raw.decode(errors="replace")}}
-            return {"status": e.code, "body": body, "headers": dict(e.headers or {}),
-                    "latency_s": time.perf_counter() - started}
-        except (urllib.error.URLError, TimeoutError) as e:
-            return {"status": 0, "body": {"error": {"message": str(e)}},
-                    "headers": {}, "latency_s": time.perf_counter() - started}
+                body = json.loads(raw.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                return self._obs("malformed", status, {}, headers, latency,
+                                 error=f"invalid JSON body: {exc}")
+            return self._classify(status, body, headers, latency)
+        except (TimeoutError, ConnectionResetError, http.client.HTTPException,
+                ssl.SSLError, OSError, ValueError, UnicodeError) as exc:
+            self._drop_connection()
+            latency = time.perf_counter() - started
+            is_timeout = isinstance(exc, TimeoutError) or \
+                "timed out" in str(exc).lower()
+            return self._obs("timeout" if is_timeout else "http_error", 0, {},
+                             [], latency, error=str(exc))
+
+    def _classify(self, status, body, headers, latency):
+        """Any provider payload shape becomes an observation, never a crash."""
+        if not isinstance(body, dict):
+            return self._obs("malformed", status, {}, headers, latency,
+                             error="response body is not a JSON object")
+        choices = body.get("choices")
+        if not isinstance(choices, list) or not choices \
+                or not isinstance(choices[0], dict):
+            return self._obs("malformed", status, body, headers, latency,
+                             error="choices missing or malformed")
+        choice = choices[0]
+        message = choice.get("message")
+        if message is None and isinstance(choice.get("text"), str):
+            message = {"content": choice["text"]}
+        if not isinstance(message, dict):
+            return self._obs("malformed", status, body, headers, latency,
+                             error="choices[0].message malformed")
+        if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+            return self._obs("refusal", status, body, headers, latency)
+        content = extract_content_text(message)
+        tool_calls = message.get("tool_calls")
+        has_tools = isinstance(tool_calls, list) and bool(tool_calls)
+        if content is None and not has_tools:
+            return self._obs("malformed", status, body, headers, latency,
+                             error="message content malformed")
+        if not (content or "").strip() and not has_tools:
+            return self._obs("empty", status, body, headers, latency)
+        return self._obs("ok", status, body, headers, latency)
 
     def ask(self, prompt: str, **kw):
         return self.chat([{"role": "user", "content": prompt}], **kw)
@@ -69,230 +628,1033 @@ class Client:
 
 def content_of(result) -> str:
     try:
-        return result["body"]["choices"][0]["message"].get("content") or ""
+        message = result["body"]["choices"][0]["message"]
     except (KeyError, IndexError, TypeError):
         return ""
+    return extract_content_text(message) or ""
 
 
 def jsd(p: Counter, q: Counter) -> float:
-    """Jensen-Shannon divergence in bits between two count distributions."""
-    keys = set(p) | set(q)
-    tp, tq = sum(p.values()) or 1, sum(q.values()) or 1
-    total = 0.0
-    for k in keys:
-        a, b = p.get(k, 0) / tp, q.get(k, 0) / tq
-        m = 0.5 * (a + b)
-        if a:
-            total += 0.5 * a * math.log2(a / m)
-        if b:
-            total += 0.5 * b * math.log2(b / m)
-    return total
+    return jsd_counts(p, q)
 
 
-def fingerprint(client: Client, samples: int) -> dict:
-    dists = {}
-    for kind, prompt in FINGERPRINT_PROMPTS.items():
-        counts = Counter()
-        for _ in range(samples):
-            r = client.ask(prompt, temperature=1.0, max_tokens=16)
-            word = content_of(r).strip().lower().split()
-            counts[word[0] if word else "<empty>"] += 1
-        dists[kind] = counts
-    return dists
+def _usage_of(obs):
+    body = obs.get("body") if isinstance(obs, dict) else None
+    if not isinstance(body, dict):
+        return None
+    usage = body.get("usage")
+    return usage if isinstance(usage, dict) else None
 
 
-def probe_tokenizer(client: Client) -> dict:
-    out = {}
-    for name, text in TOKENIZER_TEXTS.items():
-        r = client.ask(text, temperature=0, max_tokens=1)
-        usage = r["body"].get("usage") or {}
-        out[name] = usage.get("prompt_tokens")
-    return out
+def _model_of(obs):
+    body = obs.get("body") if isinstance(obs, dict) else None
+    if not isinstance(body, dict):
+        return None
+    model = body.get("model")
+    return model if isinstance(model, str) else None
 
 
-def probe_logprobs(client: Client) -> dict:
-    r = client.ask("Say hello.", temperature=0, max_tokens=4,
-                   logprobs=True, top_logprobs=5)
+def _finish_of(obs):
     try:
-        items = r["body"]["choices"][0]["logprobs"]["content"]
-        values = [i["logprob"] for i in items]
-        return {"exposed": True, "mean_logprob": statistics.fmean(values),
-                "tokens": len(values)}
-    except (KeyError, IndexError, TypeError):
-        return {"exposed": False, "mean_logprob": None, "tokens": 0}
+        finish = obs["body"]["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return None
+    return finish if isinstance(finish, str) else None
 
 
-def probe_context(client: Client, sizes=(2_000, 16_000, 64_000)) -> dict:
-    results = {}
+def _obs_record(side, probe, obs, extra=None):
+    body = obs.get("body") if isinstance(obs, dict) else None
+    usage_malformed = isinstance(body, dict) and "usage" in body \
+        and body.get("usage") is not None \
+        and not isinstance(body.get("usage"), dict)
+    rec = {"side": side, "probe": probe, "validity": obs.get("validity"),
+           "status": obs.get("status"), "latency_s": round(obs.get("latency_s", 0), 4),
+           "attempts": obs.get("attempts", 1), "model_returned": _model_of(obs),
+           "finish_reason": _finish_of(obs), "usage": _usage_of(obs),
+           "usage_malformed": usage_malformed,
+           "headers": obs.get("headers", []),
+           "error": redact(obs.get("error")) if obs.get("error") else None}
+    if extra:
+        rec.update(extra)
+    return rec
+
+
+# --------------------------------------------------------------------------
+# Probes
+# --------------------------------------------------------------------------
+
+def collect_fingerprint(target, reference, samples, seed, records):
+    """Interleaved seeded sampling; validity counted per side per prompt."""
+    rng = random.Random(seed)
+    tasks = []
+    for kind, prompt in FINGERPRINT_PROMPTS.items():
+        for _ in range(samples):
+            tasks.append(("target", kind, prompt))
+            if reference is not None:
+                tasks.append(("reference", kind, prompt))
+    rng.shuffle(tasks)
+    labels = {side: {k: [] for k in FINGERPRINT_PROMPTS}
+              for side in ("target", "reference")}
+    counts = {side: {k: Counter() for k in FINGERPRINT_PROMPTS}
+              for side in ("target", "reference")}
+    clients = {"target": target, "reference": reference}
+    for side, kind, prompt in tasks:
+        c = counts[side][kind]
+        seen = sum(c.values())
+        if seen >= 20 and c.get("ok", 0) / seen < 0.5:
+            c["circuit_breaker_skipped"] += 1
+            continue
+        obs = clients[side].ask(prompt, temperature=1.0, max_tokens=16)
+        c[obs["validity"]] += 1
+        label = None
+        if obs["validity"] == "ok":
+            label = normalize_answer(kind, content_of(obs))
+            labels[side][kind].append(label)
+        records.append(_obs_record(side, f"fingerprint:{kind}", obs,
+                                   {"label": label}))
+    return labels, counts
+
+
+def fingerprint_analysis(labels, counts, samples, seed, permutations, bootstrap):
+    per_prompt, pairs, coverage_ok, reasons = {}, [], True, []
+    for kind in FINGERPRINT_PROMPTS:
+        a, b = labels["target"][kind], labels["reference"][kind]
+        ca, cb = counts["target"][kind], counts["reference"][kind]
+        for side, lab, c in (("target", a, ca), ("reference", b, cb)):
+            attempted = sum(v for k, v in c.items()
+                            if k != "circuit_breaker_skipped")
+            rate = len(lab) / attempted if attempted else 0.0
+            if len(lab) < 30 or rate < 0.90:
+                coverage_ok = False
+                reasons.append(f"{kind}/{side}: {len(lab)} valid of {attempted} "
+                               f"attempted ({rate:.0%}); need >=30 and >=90%")
+        entry = {"n_valid_target": len(a), "n_valid_reference": len(b),
+                 "validity_target": dict(ca), "validity_reference": dict(cb),
+                 "dist_target": dict(Counter(a)), "dist_reference": dict(Counter(b)),
+                 "k_observed": len(set(a) | set(b))}
+        if a and b:
+            perm = permutation_jsd(a, b, permutations=permutations,
+                                   seed=seed + sum(kind.encode()))
+            entry.update({"jsd": perm["jsd"], "p_value": perm["p_value"],
+                          "null_median": perm["null_median"],
+                          "null_q95": perm["null_q95"],
+                          "bootstrap_ci95": bootstrap_jsd_ci(
+                              a, b, draws=bootstrap, seed=seed + 7),
+                          "aa_floor": aa_floor(a, b, seed=seed + 11)})
+            entry["signal"] = bool(
+                perm["p_value"] < 0.01 and perm["jsd"] > 0.02
+                and entry["bootstrap_ci95"][0] > (entry["aa_floor"]["scaled_q95"] or 0))
+            pairs.append((a, b))
+        per_prompt[kind] = entry
+    result = {"per_prompt": per_prompt, "coverage_ok": coverage_ok,
+              "coverage_reasons": reasons}
+    if pairs and len(pairs) == len(FINGERPRINT_PROMPTS):
+        glob = stratified_permutation_jsd(pairs, permutations=permutations,
+                                          seed=seed + 101)
+        result["global"] = glob
+        result["prompts_signalling"] = sum(
+            1 for e in per_prompt.values() if e.get("signal"))
+        result["signal"] = bool(glob["p_value"] < 0.01 and glob["jsd"] > 0.02
+                                and result["prompts_signalling"] >= 2)
+    return result
+
+
+def probe_tokenizer_pair(target, reference, records):
+    """Slope/intercept decomposition; None usage is inconclusive, not a match."""
+    texts = []
+    for motif, name in (("The quick brown fox jumps. ", "english"),
+                        ("def f(x): return x*2+1  ", "code"),
+                        ("héllo wörld ünïcode ✓ ", "unicode"),
+                        ("你好世界这是一个测试", "cjk")):
+        for reps in (1, 4, 16, 64):
+            texts.append((f"{name}x{reps}", motif * reps))
+    sides = {"target": target, "reference": reference}
+    counts = {"target": {}, "reference": {}}
+    for side, client in sides.items():
+        if client is None:
+            continue
+        for name, text in texts:
+            obs = client.ask(text, temperature=0, max_tokens=1)
+            usage = _usage_of(obs) or {}
+            pt = usage.get("prompt_tokens")
+            counts[side][name] = pt if _is_number(pt) and pt >= 0 else None
+            records.append(_obs_record(side, f"tokenizer:{name}", obs))
+    result = {"counts": counts}
+    pairs = [(counts["reference"][n], counts["target"][n]) for n, _ in texts
+             if _is_number(counts["target"].get(n))
+             and _is_number(counts["reference"].get(n))]
+    if reference is None:
+        result.update({"verdict": "descriptive only",
+                       "reason": "no reference tokenizer counts"})
+        return result
+    if len(pairs) < 8:
+        result.update({"verdict": "inconclusive",
+                       "reason": "usage.prompt_tokens absent on one or both "
+                                 "sides; absent usage is not a match",
+                       "pairs_available": len(pairs)})
+        return result
+    xs = [p[0] for p in pairs]
+    diffs = [p[1] - p[0] for p in pairs]
+    mx, md = statistics.fmean(xs), statistics.fmean(diffs)
+    denom = sum((x - mx) ** 2 for x in xs) or 1.0
+    slope_diff = sum((x - mx) * (d - md) for x, d in zip(xs, diffs)) / denom
+    intercept = md - slope_diff * mx
+    result.update({"pairs_available": len(pairs), "intercept_tokens": intercept,
+                   "slope_difference": slope_diff,
+                   "mean_difference": md})
+    if abs(slope_diff) > 0.02:
+        result.update({"verdict": "suspect",
+                       "reason": "token-count slope differs: different tokenizer "
+                                 "or counting rule, not a constant injection"})
+    elif intercept >= 8:
+        result.update({"verdict": "suspect",
+                       "reason": f"constant overhead of about {intercept:.0f} "
+                                 "tokens vs reference (injected system prompt, "
+                                 "template, or undisclosed overhead; legitimacy "
+                                 "is the user's call)"})
+    elif intercept <= -8:
+        result.update({"verdict": "suspect",
+                       "reason": f"target counts about {-intercept:.0f} fewer "
+                                 "tokens than reference at same prompts"})
+    else:
+        result.update({"verdict": "compatible",
+                       "reason": "slope and intercept compatible with reference"})
+    return result
+
+
+LT_BASE_PROMPTS = ["Say hello.", "The capital of France is",
+                   "Water is made of hydrogen and", "def add(a, b): return"]
+
+
+def collect_logprobs(target, reference, n, seed, records,
+                     record_prefix="logprobs"):
+    """LT lot. Formal violations are split by side: a reference-side
+    violation makes LT unavailable and never condemns the target."""
+    rng = random.Random(seed + 500)
+    prompts = list(LT_BASE_PROMPTS)
+    for _ in range(2):
+        prompts.append("".join(rng.choice("abcdefghjkmnpqrstuvwxyz23456789")
+                               for _ in range(12)))
+    tasks = []
+    for i, prompt in enumerate(prompts):
+        for _ in range(n):
+            tasks.append(("target", i, prompt))
+            tasks.append(("reference", i, prompt))
+    rng.shuffle(tasks)
+    per_prompt = {f"lt{i}": {"target": [], "reference": []}
+                  for i in range(len(prompts))}
+    validity = Counter()
+    violations = {"target": [], "reference": []}
+    clients = {"target": target, "reference": reference}
+    for side, i, prompt in tasks:
+        obs = clients[side].ask(prompt, temperature=1.0, max_tokens=1,
+                                logprobs=True, top_logprobs=20)
+        top, _emitted, viol = parse_top_logprobs(obs.get("body") or {})
+        validity[(side, obs["validity"], bool(top))] += 1
+        if viol:
+            violations[side].append({"side": side, "prompt": f"lt{i}",
+                                     "violations": viol})
+        if top and len(top) >= 2 and obs["validity"] in ("ok", "empty"):
+            per_prompt[f"lt{i}"][side].append(top)
+        records.append(_obs_record(side, f"{record_prefix}:lt{i}", obs,
+                                   {"top_k": len(top) if top else 0}))
+    return per_prompt, prompts, validity, violations
+
+
+def probe_context(client, claimed_context, sizes, seed, records, side="target"):
+    """Needle recall judged in tokens, not words.
+
+    A trial is judged against the claim only when the reported
+    ``prompt_tokens`` is at or under the claim, or (usage absent) the
+    size in words is at or under 90% of the claim. A silent recall
+    failure inside the claim is replicated once with a fresh code
+    before it can count as suspect: one stochastic miss is not a verdict.
+    """
+    rng = random.Random(seed + 900)
+    filler_words = ("river stone market garden window copper velvet harbor "
+                    "meadow cipher lantern orchard marble saddle timber").split()
+
+    def trial(size, depth):
+        code = "".join(rng.choice("abcdefghjkmnpqrstuvwxyz23456789")
+                       for _ in range(8))
+        words = [rng.choice(filler_words) for _ in range(size)]
+        pos = int(depth * size)
+        words.insert(pos, f"The code is {code}.")
+        prompt = (" ".join(words)
+                  + " What is the code? Answer with the code only.")
+        obs = client.ask(prompt, temperature=0, max_tokens=8)
+        usage = _usage_of(obs) or {}
+        reported = usage.get("prompt_tokens")
+        reported = reported if _is_number(reported) and reported >= 0 else None
+        if obs["validity"] == "ok" and code in content_of(obs).lower():
+            outcome = "recalled"
+        elif obs["validity"] == "ok":
+            outcome = "recall_failed_silent"
+        elif obs["validity"] == "http_error":
+            outcome = "rejected_http_error"
+        else:
+            outcome = obs["validity"]
+        if claimed_context is None:
+            judged = False
+        elif reported is not None:
+            judged = reported <= claimed_context
+        else:
+            judged = size <= 0.9 * claimed_context
+        entry = {"size_words_approx": size, "depth": depth,
+                 "outcome": outcome, "status": obs["status"],
+                 "prompt_tokens_reported": reported,
+                 "within_claimed": judged,
+                 "judged_within_claim": judged,
+                 "attempts": 1}
+        return entry, obs
+
+    results = []
     for size in sizes:
-        filler = " ".join(["filler"] * size)
-        prompt = f"The code word is zebra. {filler} What is the code word? Answer one word."
-        r = client.ask(prompt, temperature=0, max_tokens=8)
-        results[str(size)] = {"status": r["status"],
-                              "recalled": "zebra" in content_of(r).lower(),
-                              "prompt_tokens": (r["body"].get("usage") or {}).get("prompt_tokens")}
+        for depth in (0.0, 0.5, 0.95):
+            entry, obs = trial(size, depth)
+            records.append(_obs_record(side, "context", obs,
+                                       {"size": size, "depth": depth,
+                                        "outcome": entry["outcome"]}))
+            if entry["outcome"] == "recall_failed_silent" \
+                    and entry["judged_within_claim"]:
+                entry2, obs2 = trial(size, depth)
+                records.append(_obs_record(
+                    side, "context:replication", obs2,
+                    {"size": size, "depth": depth,
+                     "outcome": entry2["outcome"]}))
+                entry["attempts"] = 2
+                entry["replication_outcome"] = entry2["outcome"]
+                if entry2["outcome"] == "recalled":
+                    entry["outcome"] = "recalled"
+                    entry["prompt_tokens_reported"] = \
+                        entry2["prompt_tokens_reported"]
+            results.append(entry)
     return results
 
 
-def probe_limits(client: Client) -> dict:
-    huge = client.ask("hi", temperature=0, max_tokens=200_000)
-    bad_temp = client.ask("hi", temperature=2.5, max_tokens=1)
-    return {
-        "huge_max_tokens_status": huge["status"],
-        "huge_max_tokens_error": ((huge["body"].get("error") or {}).get("message")),
-        "bad_temperature_status": bad_temp["status"],
-        "bad_temperature_error": ((bad_temp["body"].get("error") or {}).get("message")),
-    }
+def context_capability(context, claimed_context):
+    """Capability verdict for the context probe alone.
+
+    Returns (verdict, reasons). Suspect only for judged trials (tokens
+    at/under claim, or words at/under 90% of claim without usage).
+    When the largest tested size is under 90% of the claim, a clean
+    result is capped at descriptive: the top of the claimed range was
+    not tested, and the report must say so.
+    """
+    if not claimed_context:
+        return "descriptive only", [
+            "no claimed context supplied: context results descriptive only"]
+    judged = [c for c in context if c.get("judged_within_claim")]
+    suspect_bad = [c for c in judged
+                   if c["outcome"] == "recall_failed_silent"
+                   or (c["outcome"] == "rejected_http_error"
+                       and c["status"] == 400)]
+    if suspect_bad:
+        return "suspect", [
+            "context recall failed within claimed size (judged in "
+            "reported prompt tokens, or words <=90% of claim when usage "
+            "absent; silent failures replicated once): "
+            + ", ".join(f"{c['size_words_approx']}w@{c['depth']}:"
+                        f"{c['outcome']}" for c in suspect_bad[:6])]
+    inconclusive_bad = [c for c in judged if c["outcome"] != "recalled"]
+    if inconclusive_bad:
+        return "inconclusive", [
+            "context probe inconclusive (auth/server/transport/budget "
+            "failure, not a capability finding): "
+            + ", ".join(f"{c['outcome']}({c['status']})"
+                        for c in inconclusive_bad[:4])]
+    largest = max((c["size_words_approx"] for c in context), default=0)
+    largest_reported = max(
+        (c["prompt_tokens_reported"] for c in context
+         if _is_number(c.get("prompt_tokens_reported"))), default=0)
+    coverage = max(largest, largest_reported) / claimed_context
+    if not judged:
+        return "descriptive only", [
+            "no context trial could be judged within the claim "
+            "(reported prompt tokens above claim or usage absent above "
+            "90% of claim in words); context not proven either way"]
+    if coverage < 0.9:
+        return "descriptive only", [
+            f"context coverage incomplete: largest tested size "
+            f"{largest} words / {largest_reported} reported tokens is "
+            f"{coverage:.0%} of the claimed {claimed_context} tokens; "
+            "the top of the claimed range was not tested, so context "
+            "is descriptive only, not compatible"]
+    return "compatible", [
+        f"needle recalled at all judged sizes/depths; largest tested "
+        f"{largest} words ({coverage:.0%} of claimed "
+        f"{claimed_context} tokens)"]
 
 
-def probe_tools_json(client: Client) -> dict:
+def probe_limits(client, claimed_output, budget, records):
+    """Bounded by claimed output + 1 and by worst-case cost. Never blind."""
+    result = {"claimed_output": claimed_output}
+    bad = client.ask("hi", temperature=2.5, max_tokens=1)
+    result["bad_temperature_status"] = bad["status"]
+    result["bad_temperature_error"] = redact(error_message_of(bad.get("body")))
+    records.append(_obs_record("target", "limits:bad_temperature", bad))
+    if claimed_output is None:
+        result.update({"verdict": "descriptive only",
+                       "reason": "no claimed output supplied; oversized "
+                                 "max_tokens probe disabled rather than sent blind"})
+        return result
+    probe_tokens = claimed_output + 1
+    worst = budget.worst_case_cost(16, probe_tokens) if budget else None
+    if budget is not None and budget.max_cost_usd is not None and worst is None:
+        result.update({"verdict": "inconclusive",
+                       "reason": "cost cap set but output price unknown; "
+                                 "worst case cannot be bounded, probe not sent"})
+        return result
+    if budget is not None and budget.max_cost_usd is not None \
+            and budget.cost_reserved_usd + (worst or 0) > budget.max_cost_usd:
+        result.update({"verdict": "inconclusive",
+                       "reason": "worst-case cost of limit probe exceeds "
+                                 "remaining budget; probe not sent",
+                       "worst_case_usd": worst})
+        return result
+    obs = client.ask("Say hi.", temperature=0, max_tokens=probe_tokens,
+                     stop=["\n"])
+    records.append(_obs_record("target", "limits:max_tokens", obs))
+    result.update({"probe_max_tokens": probe_tokens, "status": obs["status"],
+                   "validity": obs["validity"], "worst_case_usd": worst,
+                   "error": redact(error_message_of(obs.get("body")))})
+    if obs["validity"] == "http_error":
+        result.update({"verdict": "compatible",
+                       "reason": "max_tokens above claimed output rejected"})
+    elif obs["validity"] == "ok":
+        result.update({"verdict": "descriptive only",
+                       "reason": "max_tokens above claimed output accepted; "
+                                 "generous cap or clamp, not proof of fraud"})
+    else:
+        result.update({"verdict": "inconclusive",
+                       "reason": f"limit probe outcome {obs['validity']}"})
+    return result
+
+
+def probe_tools_json(client, records, trials=3):
     tools = [{"type": "function", "function": {
         "name": "get_weather", "description": "weather",
-        "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string"}},
                        "required": ["city"]}}}]
-    r = client.chat([{"role": "user", "content": "Weather in Paris?"}], tools=tools,
-                    temperature=0, max_tokens=64)
-    try:
-        calls = r["body"]["choices"][0]["message"].get("tool_calls") or []
-    except (KeyError, IndexError, TypeError):
-        calls = []
-    jr = client.ask("Reply with JSON only: {\"ok\": true}", temperature=0, max_tokens=32)
-    try:
-        json_ok = isinstance(json.loads(content_of(jr)), dict)
-    except (json.JSONDecodeError, TypeError):
-        json_ok = False
-    return {"tool_calls": len(calls), "json_ok": json_ok}
+    tool_ok = json_ok = tool_valid = json_valid = 0
+    for _ in range(trials):
+        obs = client.chat([{"role": "user", "content": "Weather in Paris?"}],
+                          tools=tools,
+                          tool_choice={"type": "function",
+                                       "function": {"name": "get_weather"}},
+                          temperature=0, max_tokens=64)
+        records.append(_obs_record("target", "tools", obs))
+        if obs["validity"] in ("ok", "empty"):
+            tool_valid += 1
+        try:
+            calls = obs["body"]["choices"][0]["message"].get("tool_calls") or []
+            fn = calls[0]["function"] if isinstance(calls, list) and calls else {}
+            if not isinstance(fn, dict):
+                fn = {}
+            raw_args = fn.get("arguments")
+            args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args)
+            if fn.get("name") == "get_weather" and isinstance(args, dict) \
+                    and args.get("city") == "Paris":
+                tool_ok += 1
+        except (KeyError, IndexError, TypeError, AttributeError,
+                json.JSONDecodeError):
+            pass
+        jr = client.ask('Reply with JSON only: {"ok": true}', temperature=0,
+                        max_tokens=32, response_format={"type": "json_object"})
+        records.append(_obs_record("target", "json", jr))
+        if jr["validity"] in ("ok", "empty"):
+            json_valid += 1
+        try:
+            if json.loads(content_of(jr)) == {"ok": True}:
+                json_ok += 1
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return {"trials": trials, "tool_forced_valid": tool_ok,
+            "json_exact_valid": json_ok, "tool_valid_trials": tool_valid,
+            "json_valid_trials": json_valid}
 
 
-def probe_cache_billing(client: Client, price_in=0.0, price_cached=0.0, price_out=0.0) -> dict:
-    prompt = "Cache probe. " + " ".join(["context"] * 200) + " Say hello."
-    first = client.ask(prompt, temperature=0, max_tokens=4)
-    second = client.ask(prompt, temperature=0, max_tokens=4)
-    u1, u2 = first["body"].get("usage") or {}, second["body"].get("usage") or {}
-    cached = ((u2.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0
-    prompt_tokens = u2.get("prompt_tokens") or 0
-    measured = ((prompt_tokens - cached) * price_in + cached * price_cached
-                + (u2.get("completion_tokens") or 0) * price_out) / 1_000_000
-    return {"first_prompt_tokens": u1.get("prompt_tokens"),
-            "second_prompt_tokens": prompt_tokens, "cached_tokens": cached,
-            "cache_hit_ratio": (cached / prompt_tokens) if prompt_tokens else 0.0,
-            "measured_cost_usd": measured}
+def probe_cache(client, seed, records, side):
+    # Different nonce per side even when called with the same seed, so
+    # the reference probe cannot hit the target's prefix (or vice versa)
+    # when both point at the same deployment.
+    rng = random.Random(seed + 1300 + (0 if side == "target" else 1_000_003))
+    nonce = "".join(rng.choice("abcdefghjkmnpqrstuvwxyz23456789")
+                    for _ in range(10))
+    words = [f"w{rng.randrange(10000)}" for _ in range(2600)]
+    prefix = f"Cache probe {nonce}. " + " ".join(words)
+    seq = []
+    for label, prompt in (("cold", prefix + " Say hello."),
+                          ("hot1", prefix + " Say hi."),
+                          ("hot2", prefix + " Say hey."),
+                          ("negative_control",
+                           prefix.replace(nonce, nonce + "x") + " Say hello.")):
+        obs = client.ask(prompt, temperature=0, max_tokens=4)
+        usage = _usage_of(obs) or {}
+        prompt_tokens = usage.get("prompt_tokens")
+        if not _is_number(prompt_tokens) or prompt_tokens <= 0:
+            prompt_tokens = None
+        cached = cached_tokens_of(usage)
+        seq.append({"step": label, "validity": obs["validity"],
+                    "prompt_tokens": prompt_tokens, "cached_tokens": cached,
+                    "hit_ratio": (cached / prompt_tokens)
+                    if prompt_tokens else None})
+        records.append(_obs_record(side, f"cache:{label}", obs))
+    hot = [s["hit_ratio"] for s in seq if s["step"].startswith("hot")
+           and s["hit_ratio"] is not None]
+    return {"sequence": seq, "hot_hit_ratio_mean":
+            statistics.fmean(hot) if hot else None,
+            "prefix_words_approx": 2600}
 
 
-def probe_latency(client: Client, concurrency: int = 4) -> dict:
-    def one(_):
-        return client.ask("Say hello.", temperature=0, max_tokens=4)["latency_s"]
-    started = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        latencies = list(pool.map(one, range(concurrency)))
-    return {"concurrency": concurrency, "wall_s": time.perf_counter() - started,
-            "mean_latency_s": statistics.fmean(latencies),
-            "max_latency_s": max(latencies)}
+def cache_billing_verdict(cache_target, cache_ref, discount_claimed):
+    """Billing verdict from the cache sequences. Returns (verdict, reasons).
+
+    A hit ratio >= 0.5 on the cold step or on the negative control
+    (modified prefix) is forged-cache evidence and flags suspect
+    regardless of any announced discount. Absence of cache flags only
+    when a discount is claimed or a non-forged reference hits.
+    """
+    reasons = []
+    def _ratio(cache, step):
+        if not cache:
+            return None
+        for entry in cache.get("sequence", []):
+            if entry.get("step") == step:
+                return entry.get("hit_ratio")
+        return None
+    forged_target = [step for step in ("cold", "negative_control")
+                     if (_ratio(cache_target, step) or 0) >= 0.5]
+    if forged_target:
+        reasons.append(
+            "cache announced on a prefix never seen or modified ("
+            + ", ".join(f"{step} hit ratio "
+                        f"{_ratio(cache_target, step):.2f}"
+                        for step in forged_target)
+            + "); forged cache accounting")
+        return "suspect", reasons
+    forged_ref = [step for step in ("cold", "negative_control")
+                  if (_ratio(cache_ref, step) or 0) >= 0.5]
+    hot_t = cache_target.get("hot_hit_ratio_mean") if cache_target else None
+    hot_r = cache_ref.get("hot_hit_ratio_mean") if cache_ref else None
+    if forged_ref:
+        reasons.append("reference cache accounting looks forged ("
+                       + ", ".join(forged_ref)
+                       + "); reference hit not used as evidence")
+        hot_r = None
+    if discount_claimed or (hot_r is not None and hot_r >= 0.5):
+        if hot_t is None:
+            reasons.append("cache hit ratio unmeasurable (usage absent)")
+            return "inconclusive", reasons
+        if hot_t < 0.5:
+            reasons.append(
+                f"repeated long prefix hit ratio {hot_t:.2f} despite "
+                + ("announced cache discount" if discount_claimed
+                   else f"reference hit ratio {hot_r:.2f}"))
+            return "suspect", reasons
+        reasons.append(f"cache hit ratio {hot_t:.2f} on repeated long prefix")
+        return "compatible", reasons
+    reasons.append("no cache discount claimed and reference does not "
+                   "demonstrate cache: absence of cache is not flagged")
+    return "descriptive only", reasons
 
 
-def probe_receipt(client: Client) -> dict:
-    r = client.ask("Say hello.", temperature=0, max_tokens=4)
-    receipt = r["body"].get("receipt") or {}
-    return {"present": bool(receipt), "model": receipt.get("model"),
-            "weights_manifest": receipt.get("weights_manifest"),
-            "signature_present": bool(receipt.get("signature")),
-            "headers": sorted(k.lower() for k in r["headers"])}
+
+def probe_reasoning(target, reference, n, seed, records):
+    rng = random.Random(seed + 1700)
+    problems = [(rng.randrange(11, 99), rng.randrange(3, 19),
+                 rng.randrange(3, 19)) for _ in range(n)]
+    scores = {}
+    for side, client in (("target", target), ("reference", reference)):
+        correct = valid = 0
+        for a, b, c in problems:
+            obs = client.ask(f"Compute {a} + {b} * {c}. Answer only the number.",
+                             temperature=0, max_tokens=16)
+            records.append(_obs_record(side, "reasoning", obs))
+            if obs["validity"] == "ok":
+                valid += 1
+                if content_of(obs).strip() == str(a + b * c):
+                    correct += 1
+        scores[side] = {"correct": correct, "valid": valid,
+                        "accuracy": correct / valid if valid else None}
+    return scores
 
 
-def audit(target: Client, reference: Client | None = None, samples: int = 40,
-          prices: dict | None = None, context_sizes=(2_000, 16_000, 64_000)) -> dict:
+def probe_latency(records):
+    lat = [r["latency_s"] for r in records
+           if r["side"] == "target" and r["validity"] == "ok"]
+    if not lat:
+        return {"valid_responses": 0}
+    lat.sort()
+    def pct(q):
+        return lat[min(len(lat) - 1, int(q * len(lat)))]
+    return {"valid_responses": len(lat), "p50_s": pct(0.5), "p95_s": pct(0.95),
+            "note": "descriptive only; latency carries no verdict weight"}
+
+
+def usage_arithmetic(records):
+    violations = []
+    for r in records:
+        if r.get("usage_malformed"):
+            violations.append({"probe": r["probe"], "side": r["side"],
+                               "issue": "usage is not an object"})
+            continue
+        u = r.get("usage")
+        if not isinstance(u, dict):
+            continue
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if key in u and u[key] is not None and (
+                    not _is_number(u[key]) or u[key] < 0):
+                violations.append(
+                    {"probe": r["probe"], "side": r["side"],
+                     "issue": f"{key} is not a finite non-negative number: "
+                              f"{u[key]!r}"[:160]})
+        cached_raw = _cached_tokens_raw(u)
+        if cached_raw is not None and (not _is_number(cached_raw)
+                                       or cached_raw < 0):
+            violations.append(
+                {"probe": r["probe"], "side": r["side"],
+                 "issue": "cached_tokens is not a finite non-negative "
+                          f"number: {cached_raw!r}"[:160]})
+        p, c, t = u.get("prompt_tokens"), u.get("completion_tokens"), u.get("total_tokens")
+        if all(_is_number(x) for x in (p, c, t)) and t != p + c:
+            violations.append({"probe": r["probe"], "side": r["side"],
+                               "issue": f"total_tokens {t} != prompt {p} + completion {c}"})
+        cached = cached_tokens_of(u)
+        if _is_number(p) and cached > p:
+            violations.append({"probe": r["probe"], "side": r["side"],
+                               "issue": f"cached_tokens {cached} > prompt_tokens {p}"})
+    return violations
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+
+SEVERITY = {"compatible": 0, "descriptive only": 1, "inconclusive": 2,
+            "suspect": 3, "strongly incompatible": 4}
+
+
+def audit(target, reference=None, samples=100, prices=None, seed=20261220,
+          context_sizes=None, claimed_context=None, claimed_output=None,
+          expect_tools=False, expect_json=False, cache_discount_claimed=False,
+          lt_samples=16, permutations=1999, bootstrap=500,
+          max_requests=2000, max_cost_usd=None, replicate=True,
+          reasoning_n=20) -> dict:
+    if not isinstance(samples, int) or isinstance(samples, bool) or samples <= 0:
+        raise ValueError("samples must be a positive integer")
+    if not isinstance(lt_samples, int) or isinstance(lt_samples, bool) \
+            or lt_samples < 0:
+        raise ValueError("lt_samples must be a non-negative integer")
+    for _name, _val in (("claimed_context", claimed_context),
+                        ("claimed_output", claimed_output)):
+        if _val is not None and (not _is_number(_val) or _val <= 0):
+            raise ValueError(f"{_name} must be finite and positive")
     prices = prices or {}
-    report = {"target": {"base_url": target.base_url, "model": target.model},
-              "probes": {}, "flags": []}
-    fp_target = fingerprint(target, samples)
-    report["probes"]["fingerprint"] = {k: dict(v) for k, v in fp_target.items()}
-    report["probes"]["tokenizer"] = probe_tokenizer(target)
-    report["probes"]["logprobs"] = probe_logprobs(target)
-    report["probes"]["context"] = probe_context(target, context_sizes)
-    report["probes"]["limits"] = probe_limits(target)
-    report["probes"]["tools_json"] = probe_tools_json(target)
-    report["probes"]["cache_billing"] = probe_cache_billing(
-        target, prices.get("input", 0.0), prices.get("cached", 0.0), prices.get("output", 0.0))
-    report["probes"]["latency"] = probe_latency(target)
-    report["probes"]["receipt"] = probe_receipt(target)
+    budget = Budget(max_requests=max_requests, max_cost_usd=max_cost_usd,
+                    price_input=prices.get("input", 0.0),
+                    price_cached=prices.get("cached", 0.0),
+                    price_output=prices.get("output", 0.0))
+    for client in (target, reference):
+        if client is not None and getattr(client, "budget", None) is None:
+            client.budget = budget
+    records: list = []
+    flags: list = []
+    warnings: list = []
+    if reference is not None and target.base_url == reference.base_url \
+            and target.model == reference.model:
+        warnings.append("target and reference have identical base URL and "
+                        "model: compatibility would be trivial")
 
-    score = 100.0
-    evidence = "black-box"
+    labels, counts = collect_fingerprint(target, reference, samples, seed, records)
+    fp = None
     if reference is not None:
-        fp_ref = fingerprint(reference, samples)
-        divergences = {k: jsd(fp_target[k], fp_ref[k]) for k in fp_target}
-        mean_jsd = statistics.fmean(divergences.values())
-        report["probes"]["fingerprint_jsd"] = {**divergences, "mean": mean_jsd}
-        ref_tok = probe_tokenizer(reference)
-        report["probes"]["tokenizer_reference"] = ref_tok
-        tok_match = all(report["probes"]["tokenizer"].get(k) == ref_tok.get(k)
-                        for k in ref_tok)
-        report["probes"]["tokenizer_match"] = tok_match
-        ref_lp = probe_logprobs(reference)
-        report["probes"]["logprobs_reference"] = ref_lp
-        if mean_jsd > 0.35:
-            report["flags"].append("fingerprint strongly incompatible with reference")
-            score -= 55
-        elif mean_jsd > 0.12:
-            report["flags"].append("fingerprint drift vs reference (quantization or config)")
-            score -= 30
-        elif mean_jsd > 0.05:
-            report["flags"].append("mild fingerprint drift vs reference")
-            score -= 10
-        if not tok_match:
-            report["flags"].append(
-                "tokenizer counts differ from reference (injected prompt or other tokenizer)")
-            score -= 25
-        lp, rlp = report["probes"]["logprobs"], ref_lp
-        if lp["exposed"] and rlp["exposed"]:
-            evidence = "black-box+logprobs"
-            if abs(lp["mean_logprob"] - rlp["mean_logprob"]) > 0.35:
-                report["flags"].append("logprob mean far from reference")
-                score -= 20
-    ctx = report["probes"]["context"]
-    if any(not v["recalled"] for v in ctx.values()):
-        report["flags"].append("context recall failed at a probed size (truncation or cap)")
-        score -= 20
-    if report["probes"]["tools_json"]["tool_calls"] == 0:
-        report["flags"].append("tool calling not observed")
-        score -= 5
-    if not report["probes"]["tools_json"]["json_ok"]:
-        report["flags"].append("strict JSON not observed")
-        score -= 5
-    if report["probes"]["cache_billing"]["cache_hit_ratio"] == 0:
-        report["flags"].append("no cached tokens on repeated prefix (cache absent or billed full)")
-        score -= 5
-    if report["probes"]["receipt"]["present"]:
-        evidence += "+receipt"
-    score = max(0.0, min(100.0, score))
-    empty_rate = (sum(v.get("<empty>", 0) for v in fp_target.values())
-                  / max(1, sum(sum(v.values()) for v in fp_target.values())))
-    report["probes"]["fingerprint_empty_rate"] = empty_rate
-    if empty_rate > 0.2 or reference is None:
-        verdict = "inconclusive"
-        if reference is None:
-            report["flags"].append("no reference endpoint: descriptive audit only")
-        if empty_rate > 0.2:
-            report["flags"].append("too many empty or failed fingerprint responses")
+        fp = fingerprint_analysis(labels, counts, samples, seed,
+                                  permutations, bootstrap)
+
+    tokenizer = probe_tokenizer_pair(target, reference, records)
+
+    lt = {"available": False, "reason": "no reference"}
+    lt_violations = {"target": [], "reference": []}
+    side_valid = {side: sum(len(v) for v in labels[side].values())
+                  for side in labels}
+    sides_alive = reference is not None and min(side_valid.values()) >= 30
+    if reference is not None and not sides_alive:
+        lt = {"available": False,
+              "reason": "a side produced <30 valid fingerprint responses; "
+                        "LT/reasoning/reference-cache skipped to save budget"}
+    if sides_alive and lt_samples > 0:
+        per_prompt, lt_prompts, lt_validity, lt_violations = collect_logprobs(
+            target, reference, lt_samples, seed, records)
+        lt = logprob_tracking(per_prompt, permutations=permutations,
+                              seed=seed + 3, expected_n=lt_samples)
+        lt["prompts"] = lt_prompts
+        lt["validity_counts"] = {f"{s}/{v}/topk={t}": n
+                                 for (s, v, t), n in sorted(lt_validity.items())}
+        lt["formal_violations"] = (lt_violations["target"]
+                                   + lt_violations["reference"])
+        lt["formal_violations_target"] = lt_violations["target"]
+        lt["formal_violations_reference"] = lt_violations["reference"]
+        if lt_violations["reference"]:
+            # A broken reference cannot condemn the target: LT is
+            # unavailable, its S is kept only as a labelled diagnostic.
+            lt["S_diagnostic_not_used"] = lt.pop("S", None)
+            lt.pop("p_value", None)
+            lt["available"] = False
+            lt["level"] = None
+            lt["reason"] = ("reference logprob formal violations "
+                            f"({len(lt_violations['reference'])} rows); "
+                            "LT unavailable, no verdict against the "
+                            "target from a broken reference")
+
+    if context_sizes is None:
+        if claimed_context:
+            context_sizes = sorted({max(100, claimed_context // 4),
+                                    max(200, claimed_context // 2),
+                                    int(claimed_context * 0.9)})
+        else:
+            context_sizes = [2000, 8000]
+    context = probe_context(target, claimed_context, context_sizes, seed, records)
+    limits = probe_limits(target, claimed_output, budget, records)
+    tools_json = probe_tools_json(target, records)
+    cache_target = probe_cache(target, seed, records, "target")
+    cache_ref = probe_cache(reference, seed, records, "reference") \
+        if sides_alive else None
+    reasoning = probe_reasoning(target, reference, reasoning_n, seed, records) \
+        if sides_alive and reasoning_n > 0 else None
+
+    receipt_obs = target.ask("Say hello.", temperature=0, max_tokens=4)
+    records.append(_obs_record("target", "receipt", receipt_obs))
+    _rb = receipt_obs.get("body")
+    receipt_body = _rb.get("receipt") if isinstance(_rb, dict) else None
+    if not isinstance(receipt_body, dict):
+        receipt_body = {}
+
+    # ---- identity axis -------------------------------------------------
+    model_mismatch = [r for r in records if r["side"] == "target"
+                      and r["validity"] == "ok" and r["model_returned"]
+                      and r["model_returned"] != target.model]
+    identity = {"verdict": "inconclusive", "reasons": []}
+
+    def formal_target_verdict():
+        """Target formal logprob violations: suspect on the first lot,
+        strongly incompatible only when a fresh LT lot replicates
+        violations on at least 2 prompts. A single isolated violation
+        never produces the strong level."""
+        first = lt_violations["target"]
+        if not first:
+            return None
+        info = {"first_lot_violations": len(first),
+                "first_lot_prompts": sorted({v["prompt"] for v in first}),
+                "replication_violations": None,
+                "replication_prompts": []}
+        if replicate and lt_samples > 0:
+            _pp, _pr, _val, viol2 = collect_logprobs(
+                target, reference, lt_samples, seed + 4243, records,
+                record_prefix="logprobs_replication")
+            info["replication_violations"] = len(viol2["target"])
+            info["replication_prompts"] = sorted(
+                {v["prompt"] for v in viol2["target"]})
+            lt["formal_violations_replication"] = viol2["target"]
+        identity["formal_logprob_violations"] = info
+        lt["formal_replication_info"] = info
+        if len(info["replication_prompts"]) >= 2:
+            return ("strongly incompatible",
+                    "target logprob formal violations replicated on a "
+                    f"fresh lot across {len(info['replication_prompts'])} "
+                    "prompts (arithmetic impossibilities): "
+                    + json.dumps(first[:3]))
+        return ("suspect",
+                "target logprob formal violations on the first lot "
+                f"({len(first)} rows, prompts "
+                f"{info['first_lot_prompts']}); strong level requires "
+                "replication on a fresh lot across >=2 prompts: "
+                + json.dumps(first[:3]))
+
+    formal = formal_target_verdict() if reference is not None else None
+    if reference is None:
+        identity = {"verdict": "descriptive only",
+                    "reasons": ["no reference endpoint: identity cannot be "
+                                "compared, only described"]}
+    elif not fp["coverage_ok"]:
+        identity = {"verdict": "inconclusive",
+                    "reasons": ["fingerprint coverage gate failed"] + fp["coverage_reasons"]}
+        if formal is not None:
+            # Formal arithmetic is self-contained: it stands even when
+            # the fingerprint comparison is inconclusive.
+            identity["verdict"] = formal[0]
+            identity["reasons"].append(formal[1])
+            identity["formal_logprob_violations"] = \
+                lt.get("formal_replication_info")
     else:
-        verdict = ("compatible" if score >= 85 else
-                   "suspect" if score >= 55 else "strongly incompatible")
-    report["score"] = score
-    report["verdict"] = verdict
-    report["evidence_level"] = evidence
-    report["limits"] = ("Black-box evidence cannot prove internal weight format, hardware, "
-                        "data retention or identity at 100%. Exact proof needs signed "
-                        "receipts, TEE attestation, activation proofs or exact referee replay.")
+        pvals = [fp["global"]["p_value"]]
+        if lt.get("available"):
+            pvals.append(lt["p_value"])
+        adjusted = holm_adjust(pvals)
+        fp_signal = bool(fp["signal"] and adjusted[0] <= 0.01)
+        lt_level = lt.get("level") if lt.get("available") else None
+        if lt_violations["target"]:
+            lt_level = None  # S contaminated by formal violations
+        identity["holm_adjusted_p"] = {"fingerprint": adjusted[0],
+                                       "logprob_tracking": adjusted[1]
+                                       if len(adjusted) > 1 else None}
+        strong_candidate = bool(
+            fp_signal and fp["global"]["jsd"] >= 0.12
+            and (lt_level in ("suspect", "strong")
+                 or fp["global"]["jsd"] >= 0.35))
+        replicated = None
+        if strong_candidate and replicate:
+            labels2, counts2 = collect_fingerprint(
+                target, reference, min(samples, 60), seed + 4242, records)
+            fp2 = fingerprint_analysis(labels2, counts2, min(samples, 60),
+                                       seed + 4242, permutations, bootstrap)
+            replicated = bool(fp2.get("signal"))
+            identity["replication"] = {
+                "global_jsd": fp2.get("global", {}).get("jsd"),
+                "p_value": fp2.get("global", {}).get("p_value"),
+                "signal_replicated": replicated}
+        if formal is not None and formal[0] == "strongly incompatible":
+            identity["verdict"] = "strongly incompatible"
+            identity["reasons"].append(formal[1])
+        elif strong_candidate and replicated:
+            identity["verdict"] = "strongly incompatible"
+            identity["reasons"].append(
+                f"fingerprint global JSD {fp['global']['jsd']:.3f} "
+                f"(permutation p {fp['global']['p_value']:.4f}), replicated "
+                "on a fresh lot")
+        elif formal is not None or fp_signal \
+                or lt_level in ("suspect", "strong") \
+                or tokenizer["verdict"] == "suspect" or model_mismatch:
+            identity["verdict"] = "suspect"
+            if formal is not None:
+                identity["reasons"].append(formal[1])
+            if fp_signal:
+                identity["reasons"].append(
+                    f"fingerprint global JSD {fp['global']['jsd']:.3f}, "
+                    f"p {fp['global']['p_value']:.4f}, "
+                    f"{fp['prompts_signalling']}/3 prompts signalling")
+            if lt_level in ("suspect", "strong"):
+                identity["reasons"].append(
+                    f"logprob tracking S {lt['S']:.3f} nats, p {lt['p_value']:.4f}, "
+                    f"{lt['prompts_signalling']}/{lt['prompts_usable']} prompts")
+            if tokenizer["verdict"] == "suspect":
+                identity["reasons"].append(tokenizer["reason"])
+            if model_mismatch:
+                identity["reasons"].append(
+                    f"returned model differs from requested on "
+                    f"{len(model_mismatch)} responses (alias snapshots can "
+                    "explain this; verify with provider)")
+        elif lt_level == "watch":
+            # Surveillance level only: not a suspect verdict on its own.
+            identity["verdict"] = "compatible"
+            identity["reasons"].append(
+                f"logprob tracking watch level: S {lt['S']:.3f}, "
+                f"p {lt['p_value']:.4f}; retest with fresh prompts "
+                "before concluding")
+        else:
+            identity["verdict"] = "compatible"
+            identity["reasons"].append(
+                f"fingerprint global JSD {fp['global']['jsd']:.3f} within "
+                f"permutation null (q95 {fp['global']['null_q95']:.3f}); "
+                "compatible on these prompts at this power, not proof of "
+                "identical weights")
+        if tokenizer["verdict"] == "inconclusive":
+            identity["reasons"].append("tokenizer: " + tokenizer["reason"])
+        if not lt.get("available"):
+            identity["reasons"].append(
+                "logprob tracking unavailable: " + str(lt.get("reason")))
+
+    # ---- capability axis ----------------------------------------------
+    capability = {"verdict": "descriptive only", "reasons": []}
+    cap_verdicts = []
+    ctx_verdict, ctx_reasons = context_capability(context, claimed_context)
+    capability["reasons"].extend(ctx_reasons)
+    if claimed_context:
+        cap_verdicts.append(ctx_verdict)
+    if limits["verdict"] in ("compatible", "suspect", "inconclusive"):
+        cap_verdicts.append(limits["verdict"])
+        capability["reasons"].append("limits: " + limits["reason"])
+    if expect_tools:
+        if tools_json["tool_valid_trials"] < 2:
+            cap_verdicts.append("inconclusive")
+        else:
+            ok = tools_json["tool_forced_valid"] >= 2
+            cap_verdicts.append("compatible" if ok else "suspect")
+        capability["reasons"].append(
+            f"forced tool call valid {tools_json['tool_forced_valid']}/"
+            f"{tools_json['trials']}")
+    if expect_json:
+        if tools_json["json_valid_trials"] < 2:
+            cap_verdicts.append("inconclusive")
+        else:
+            ok = tools_json["json_exact_valid"] >= 2
+            cap_verdicts.append("compatible" if ok else "suspect")
+        capability["reasons"].append(
+            f"exact JSON valid {tools_json['json_exact_valid']}/"
+            f"{tools_json['trials']}")
+    if reasoning and reasoning["target"]["accuracy"] is not None \
+            and reasoning["reference"]["accuracy"] is not None:
+        gap = reasoning["reference"]["accuracy"] - reasoning["target"]["accuracy"]
+        capability["reasoning_accuracy_gap"] = gap
+        if gap >= 0.25:
+            cap_verdicts.append("suspect")
+            capability["reasons"].append(
+                f"procedural reasoning accuracy {gap:.0%} below reference "
+                f"({reasoning['target']['correct']}/{reasoning['target']['valid']} "
+                f"vs {reasoning['reference']['correct']}/"
+                f"{reasoning['reference']['valid']})")
+    if cap_verdicts:
+        capability["verdict"] = max(cap_verdicts, key=lambda v: SEVERITY[v])
+
+    # ---- billing / cache axis -----------------------------------------
+    arith = usage_arithmetic(records)
+    cache_verdict, cache_reasons = cache_billing_verdict(
+        cache_target, cache_ref, cache_discount_claimed)
+    billing = {"verdict": cache_verdict, "reasons": list(cache_reasons)}
+    if arith:
+        billing["verdict"] = max(billing["verdict"], "suspect",
+                                 key=lambda v: SEVERITY[v])
+        billing["reasons"].append(f"{len(arith)} usage arithmetic violations")
+    if not budget.prices_known:
+        billing["reasons"].append("prices not declared: cost unknown, "
+                                  "billing verdict capped at descriptive/suspect")
+
+    # ---- provenance axis ----------------------------------------------
+    provenance = {"verdict": "inconclusive",
+                  "receipt_present": bool(receipt_body),
+                  "reasons": ["receipt present but not cryptographically "
+                              "verified (no known public key / nonce binding "
+                              "checked): no evidence value"
+                              if receipt_body else
+                              "no verifiable receipt: provenance unproven, "
+                              "which is not a failure"]}
+
+    # ---- reliability axis ---------------------------------------------
+    target_records = [r for r in records if r["side"] == "target"]
+    validity_counts = Counter(r["validity"] for r in target_records)
+    total = sum(validity_counts.values()) or 1
+    ok_rate = validity_counts.get("ok", 0) / total
+    reliability = {"validity_counts": dict(validity_counts),
+                   "ok_rate": ok_rate, "latency": probe_latency(records)}
+    if ok_rate < 0.5:
+        reliability["verdict"] = "inconclusive"
+        reliability["reasons"] = [f"only {ok_rate:.0%} of target observations "
+                                  "valid; endpoint or credentials failing"]
+    elif ok_rate < 0.9:
+        reliability["verdict"] = "suspect"
+        reliability["reasons"] = [f"{ok_rate:.0%} valid observations"]
+    else:
+        reliability["verdict"] = "compatible"
+        reliability["reasons"] = [f"{ok_rate:.0%} valid observations"]
+
+    axes = {"identity": identity, "capability": capability,
+            "billing_cache": billing, "provenance": provenance,
+            "reliability": reliability}
+    # Synthesis: worst conclusive axis; inconclusive identity blocks
+    # "compatible" but does not mask a suspect/strong axis.
+    conclusive = [a["verdict"] for name, a in axes.items()
+                  if name != "provenance"
+                  and a["verdict"] in ("compatible", "suspect",
+                                       "strongly incompatible")]
+    worst = max(conclusive, key=lambda v: SEVERITY[v]) if conclusive else None
+    if worst in ("suspect", "strongly incompatible"):
+        verdict = worst
+    elif identity["verdict"] in ("inconclusive", "descriptive only"):
+        verdict = "inconclusive"
+    elif worst == "compatible":
+        verdict = "compatible"
+    else:
+        verdict = "inconclusive"
+    for name, axis in axes.items():
+        for reason in axis["reasons"]:
+            if axis["verdict"] in ("suspect", "strongly incompatible"):
+                flags.append(f"{name}: {reason}")
+    evidence = "black-box+logprobs" if lt.get("available") else "black-box"
+    triage = None
+    if verdict != "inconclusive":
+        triage = {"compatible": 100, "suspect": 50,
+                  "strongly incompatible": 0}[verdict]
+    report = {
+        "tool": "llm-audit-forge", "tool_version": __version__,
+        "battery_version": BATTERY_VERSION,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "seed": seed,
+        "target": {"base_url": target.base_url_redacted, "model": target.model},
+        "reference": ({"base_url": reference.base_url_redacted,
+                       "model": reference.model} if reference else None),
+        "config": {"samples_per_prompt": samples, "lt_samples": lt_samples,
+                   "permutations": permutations,
+                   "claimed_context": claimed_context,
+                   "claimed_output": claimed_output,
+                   "expect_tools": expect_tools, "expect_json": expect_json,
+                   "cache_discount_claimed": cache_discount_claimed},
+        "warnings": warnings,
+        "axes": axes,
+        "verdict": verdict,
+        "triage_index_secondary": triage,
+        "triage_index_note": "uncalibrated sorting aid only; the per-axis "
+                             "verdicts are the result. Null when inconclusive.",
+        "evidence_level": evidence,
+        "flags": flags,
+        "budget": budget.summary(),
+        "probes": {
+            "fingerprint": fp,
+            "fingerprint_distributions": {
+                side: {k: dict(Counter(v)) for k, v in labels[side].items()}
+                for side in labels},
+            "tokenizer": tokenizer,
+            "logprob_tracking": lt,
+            "context": context,
+            "limits": limits,
+            "tools_json": tools_json,
+            "cache_target": cache_target,
+            "cache_reference": cache_ref,
+            "reasoning": reasoning,
+            "receipt": {"present": bool(receipt_body),
+                        "verified": False,
+                        "note": "unverified receipt grants no evidence"},
+            "usage_arithmetic_violations": arith,
+        },
+        "observations": records,
+        "limits_statement": (
+            "Black-box evidence cannot prove internal weight format, "
+            "hardware, data retention, intention, or identity at 100%. "
+            "Verdicts are compatibility with the reference / claimed spec "
+            "on these prompts, at this sample size and date. Exact proof "
+            "needs provider cooperation: verified signed receipts, TEE "
+            "attestation, or exact referee replay with claimed open weights. "
+            "A relay that recognises audit prompts can evade published "
+            "probes; rotate seeds and prompts."),
+    }
+    # Final pass: strict-JSON sanitisation, then exact replacement of
+    # the real target/reference keys anywhere a provider echoed them
+    # (model field, headers, errors, usage). The CLI repeats the exact
+    # replacement on the serialised JSON and Markdown before writing.
+    report = sanitize_json_obj(report)
+    report = redact_secrets_in_obj(
+        report, [target.api_key,
+                 reference.api_key if reference is not None else None])
     return report
 
 
 def render_markdown(report: dict) -> str:
     lines = ["# LLM Audit Forge report", "",
-             f"- Target: `{report['target']['base_url']}` model `{report['target']['model']}`",
-             f"- Verdict: **{report['verdict']}** (score {report['score']:.0f}/100)",
-             f"- Evidence level: `{report['evidence_level']}`", "", "## Flags"]
+             f"- Target: `{report['target']['base_url']}` model "
+             f"`{report['target']['model']}`",
+             f"- Verdict: **{report['verdict']}**",
+             f"- Evidence level: `{report['evidence_level']}`",
+             f"- Seed: {report['seed']}  Battery: {report['battery_version']}",
+             "", "## Axes"]
+    for name, axis in report["axes"].items():
+        lines.append(f"- **{name}**: {axis['verdict']}")
+        for reason in axis["reasons"]:
+            lines.append(f"  - {reason}")
+    lines += ["", "## Flags"]
     lines += [f"- {f}" for f in report["flags"]] or ["- none"]
-    lines += ["", "## Probes", "", "```json",
-              json.dumps(report["probes"], indent=2, ensure_ascii=False), "```",
-              "", "## Limits", "", report["limits"], ""]
+    if report["warnings"]:
+        lines += ["", "## Warnings"] + [f"- {w}" for w in report["warnings"]]
+    lines += ["", "## Budget", "", "```json",
+              json.dumps(report["budget"], indent=2), "```",
+              "", "## Limits", "", report["limits_statement"], ""]
     return "\n".join(lines)
